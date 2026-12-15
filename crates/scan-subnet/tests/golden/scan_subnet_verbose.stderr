@@ -1,0 +1,6 @@
+[verbose] Scanning 6 host(s) in 192.168.50.56/29 (timeout=1.5s, connect_timeout=0.75s, concurrency=64)...
+[verbose] Discovered 192.168.50.59 (Kitchen, Big): Gen2 SNSW-001P16EU (fw=1.3.0, auth_enabled=True)
+[verbose] Discovered 192.168.50.60: Gen1 SHSW-1 (fw=20241002, auth_enabled=False)
+[verbose] Discovered 192.168.50.61: Gen4 S4SW-001P16EU (fw=1.4.0, auth_enabled=True)
+[verbose] Discovered 192.168.50.62: Gen2 SNPL-00112UK (fw=unknown, auth_enabled=None)
+Discovered 4 Shelly device(s) on 192.168.50.56/29 (1 with auth disabled)

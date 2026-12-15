@@ -1,0 +1,3 @@
+# Golden files must be compared byte-for-byte (CSV uses CRLF line endings).
+crates/*/tests/golden/** -text
+crates/*/tests/golden/*.stdout whitespace=cr-at-eol

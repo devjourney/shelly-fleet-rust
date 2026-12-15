@@ -1,0 +1,30 @@
+# Cargo build output
+/target/
+
+# Fleet outputs, device inventories, and backups/keys (never commit)
+/output/
+*.csv
+*.zip
+*.key
+*.log
+*methods-cache*.json
+passwd256
+
+# Local environment / secret files
+.env
+.env.*
+.envrc
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+.venv/
+
+# Python bytecode (golden-file generator)
+__pycache__/
+
+# OS / editor artifacts
+.DS_Store
+*.swp
+*~
