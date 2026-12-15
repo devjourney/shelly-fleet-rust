@@ -7,7 +7,9 @@ use shelly_common::backup::{
     fetch_target_shelly_info, inspect_local_backup, required_methods, sha256_hex,
     upload_backup_archive, verify_backup_compatibility,
 };
-use shelly_common::cli::{seconds, DeviceArgs};
+use shelly_common::cli::{
+    parse_non_negative_duration_secs, parse_positive_duration_secs, seconds, DeviceArgs,
+};
 use shelly_common::constants::*;
 use shelly_common::output::{format_device_label, print_error, print_status, vlog};
 use shelly_common::rpc::{
@@ -27,24 +29,24 @@ struct Cli {
     common: DeviceArgs,
     /// Path to the backup .zip archive (<backup_zip>.key is inferred when encrypted)
     backup_zip: PathBuf,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_INITIAL_WAIT)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_INITIAL_WAIT, value_parser = parse_non_negative_duration_secs)]
     reboot_initial_wait: f64,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_POLL_INTERVAL)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_POLL_INTERVAL, value_parser = parse_positive_duration_secs)]
     reboot_poll_interval: f64,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_WAIT_TIMEOUT)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_WAIT_TIMEOUT, value_parser = parse_positive_duration_secs)]
     reboot_wait_timeout: f64,
     #[arg(long, default_value_t = DEFAULT_BACKUP_CHUNK_SIZE)]
     chunk_size: usize,
 }
 
 fn validate(cli: &Cli) {
-    let error = if cli.chunk_size == 0 {
-        Some("--chunk-size must be a positive integer")
-    } else if cli.reboot_poll_interval <= 0.0 {
+    let error = if cli.chunk_size == 0 || cli.chunk_size > MAX_BACKUP_CHUNK_SIZE {
+        Some("--chunk-size must be between 1 and 1048576")
+    } else if !cli.reboot_poll_interval.is_finite() || cli.reboot_poll_interval <= 0.0 {
         Some("--reboot-poll-interval must be > 0")
-    } else if cli.reboot_wait_timeout <= 0.0 {
+    } else if !cli.reboot_wait_timeout.is_finite() || cli.reboot_wait_timeout <= 0.0 {
         Some("--reboot-wait-timeout must be > 0")
-    } else if cli.reboot_initial_wait < 0.0 {
+    } else if !cli.reboot_initial_wait.is_finite() || cli.reboot_initial_wait < 0.0 {
         Some("--reboot-initial-wait must be >= 0")
     } else {
         None
@@ -231,14 +233,7 @@ async fn restore(cli: &Cli) -> Result<RestoreSummary, String> {
         .await
         .map_err(|e| e.to_string())?;
     let host = resolved.connect_host;
-    let client = RpcClient::new(
-        cli.common
-            .timeouts
-            .build_client()
-            .map_err(|e| e.to_string())?,
-        cli.common.resolved_password(),
-        cli.common.verbose,
-    );
+    let client = cli.common.rpc_client()?;
     print_status(&format!("Connecting to target device {host}..."));
     let target_info = fetch_target_shelly_info(&client, &host).await?;
     verify_backup_compatibility(&bundle.manifest, &target_info, "pre-upload")?;

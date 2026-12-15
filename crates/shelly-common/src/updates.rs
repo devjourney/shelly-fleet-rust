@@ -246,14 +246,48 @@ pub async fn fetch_update_info(
     );
     if verified {
         out.insert("previous_firmware_version".into(), json!(current_version));
-        let (post, _) = probe_live_device_row(client, ip, Some(&live)).await;
-        if let Some(version) = post
+        let (post, post_error) = probe_live_device_row(client, ip, Some(&live)).await;
+        let post_version = post
             .as_ref()
             .and_then(|row| row.get("version"))
             .map(|v| v.trim())
             .filter(|v| !v.is_empty())
-        {
+            .map(str::to_string);
+        if let Some(version) = &post_version {
             out.insert("current_firmware_version".into(), json!(version));
+        }
+        if !current_version.is_empty() && available != "unknown" {
+            match post_version.as_deref() {
+                None => {
+                    let detail = if post_error.is_empty() {
+                        "unable to verify post-update firmware version via /shelly".to_string()
+                    } else {
+                        format!(
+                            "unable to verify post-update firmware version via /shelly ({post_error})"
+                        )
+                    };
+                    out.insert("previous_firmware_version".into(), json!(""));
+                    out.insert("up_to_date".into(), json!(false));
+                    out.insert("available_firmware_version".into(), json!(available));
+                    out.insert("error".into(), json!(detail));
+                    out.insert("status".into(), json!("update-unconfirmed"));
+                    return out;
+                }
+                Some(new_version) if new_version == current_version => {
+                    out.insert("previous_firmware_version".into(), json!(""));
+                    out.insert("up_to_date".into(), json!(false));
+                    out.insert("available_firmware_version".into(), json!(available));
+                    out.insert(
+                        "error".into(),
+                        json!(format!(
+                            "firmware version remained {current_version} after update (expected {available})"
+                        )),
+                    );
+                    out.insert("status".into(), json!("update-unconfirmed"));
+                    return out;
+                }
+                _ => {}
+            }
         }
         out.insert("up_to_date".into(), json!(true));
         out.insert("update_applied".into(), json!(true));
@@ -328,5 +362,79 @@ mod tests {
             pick_available_version(&json!({"has_update": false, "version": "9"}), ""),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn rejects_false_positive_update_when_firmware_version_unchanged() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let update_called = Arc::new(AtomicBool::new(false));
+        let update_called_bg = update_called.clone();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.starts_with("/shelly") {
+                    // Firmware remains 2.0.0 even after Shelly.Update was triggered
+                    r#"{"gen":2,"model":"M","app":"A","id":"mock","ver":"2.0.0","auth_en":false,"name":"Plug"}"#
+                } else if path.starts_with("/rpc/Shelly.CheckForUpdate") {
+                    if update_called_bg.load(Ordering::SeqCst) {
+                        r#"{"has_update":false}"#
+                    } else {
+                        r#"{"stable":{"version":"2.0.1"}}"#
+                    }
+                } else if path.starts_with("/rpc/Shelly.Update") {
+                    update_called_bg.store(true, Ordering::SeqCst);
+                    r#"{}"#
+                } else {
+                    r#"{}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let raw_client = crate::cli::build_client(2.0, Some(2.0), Some(2.0)).unwrap();
+        let client = RpcClient::new(raw_client, None, false);
+        let row = CsvRow::from([
+            ("ip".into(), format!("127.0.0.1:{port}")),
+            ("name".into(), "Plug".into()),
+            ("version".into(), "2.0.0".into()),
+            ("generation".into(), "Gen2".into()),
+        ]);
+        let opts = UpdateOptions {
+            apply: true,
+            initial_wait: 0.0,
+            poll_interval: 0.01,
+            wait_timeout: 2.0,
+        };
+        let result = fetch_update_info(&client, &row, opts, false).await;
+        assert_eq!(result.get("update_applied"), Some(&json!(false)));
+        assert_eq!(result.get("status"), Some(&json!("update-unconfirmed")));
+        assert!(result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("remained 2.0.0"));
     }
 }

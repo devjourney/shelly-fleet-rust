@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
 use serde_json::Value;
@@ -23,9 +23,88 @@ impl fmt::Display for TargetResolutionError {
 }
 impl std::error::Error for TargetResolutionError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpScheme {
+    #[default]
+    Http,
+    Https,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Http => "http",
+            Self::Https => "https",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedEndpoint {
+    pub scheme: HttpScheme,
+    pub host: String,
+    pub is_ipv6: bool,
+    pub port: Option<u16>,
+}
+
+impl ValidatedEndpoint {
+    pub fn from_ip(scheme: HttpScheme, ip: IpAddr, port: Option<u16>) -> Self {
+        Self {
+            scheme,
+            host: ip.to_string(),
+            is_ipv6: ip.is_ipv6(),
+            port,
+        }
+    }
+
+    pub fn authority(&self) -> String {
+        let base = if self.is_ipv6 {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(port) => format!("{base}:{port}"),
+            None => base,
+        }
+    }
+
+    /// Formats the connection target passed to `RpcClient` and recorded in `ResolvedHost`.
+    /// HTTP targets preserve bare `host[:port]` formatting; HTTPS targets preserve `https://`.
+    pub fn connect_target(&self) -> String {
+        match self.scheme {
+            HttpScheme::Http => self.authority(),
+            HttpScheme::Https => format!("https://{}", self.authority()),
+        }
+    }
+
+    pub fn url_for_path(&self, path: &str) -> Result<String, String> {
+        if !path.starts_with('/') || path.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            return Err(format!("Invalid RPC path: {}", py_repr(path)));
+        }
+        Ok(format!(
+            "{}://{}{path}",
+            self.scheme.as_str(),
+            self.authority()
+        ))
+    }
+
+    pub fn cache_key(&self) -> String {
+        format!("{}://{}", self.scheme.as_str(), self.authority())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHost {
     pub input_target: String,
+    pub scheme: HttpScheme,
     pub connect_host: String,
     pub ip: String,
     pub port: Option<u16>,
@@ -75,7 +154,193 @@ pub fn classify_target(target: &str) -> Result<TargetKind, TargetResolutionError
     Ok(TargetKind::Device)
 }
 
-fn split_host_and_port(raw_target: &str) -> Result<(String, Option<u16>), TargetResolutionError> {
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    // Reject all-numeric labels (e.g. malformed IPv4 literals like 192.168.1.999).
+    if labels
+        .iter()
+        .all(|label| !label.is_empty() && label.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+fn parse_nonzero_port(port_str: &str, raw_target: &str) -> Result<u16, String> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("Invalid port in target: {}", py_repr(raw_target)));
+    }
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| format!("Invalid port in target: {}", py_repr(raw_target)))
+}
+
+/// Strictly validates a connection host/endpoint from a CSV `ip` column or `RpcClient` target.
+/// Accepts IPv4, bracketed or bare IPv6, DNS hostnames (with optional `:port`), and
+/// `http://` or `https://` authority-only URLs. Rejects paths, query strings, fragments,
+/// userinfo (`@`), backslashes, whitespace, and control characters.
+pub fn validate_connect_host(raw: &str) -> Result<ValidatedEndpoint, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err("Target host cannot be empty".into());
+    }
+    if value
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return Err(format!(
+            "Invalid characters in target host: {}",
+            py_repr(raw)
+        ));
+    }
+    if let Some((_, after_scheme)) = value.split_once("://") {
+        let authority_part = after_scheme.split('/').next().unwrap_or("");
+        if authority_part.contains('@') {
+            return Err(format!(
+                "Target URL must not contain userinfo: {}",
+                py_repr(raw)
+            ));
+        }
+        if authority_part.ends_with(':') {
+            return Err(format!("Invalid port in target: {}", py_repr(raw)));
+        }
+        let parsed = url::Url::parse(value)
+            .map_err(|e| format!("Invalid target URL {}: {e}", py_repr(raw)))?;
+        let scheme = match parsed.scheme() {
+            "http" => HttpScheme::Http,
+            "https" => HttpScheme::Https,
+            other => {
+                return Err(format!(
+                    "Unsupported URL scheme {} in target {}",
+                    py_repr(other),
+                    py_repr(raw)
+                ))
+            }
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!(
+                "Target URL must not contain userinfo: {}",
+                py_repr(raw)
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(format!(
+                "Target URL must not contain a query or fragment: {}",
+                py_repr(raw)
+            ));
+        }
+        if !parsed.path().is_empty() && parsed.path() != "/" {
+            return Err(format!(
+                "Target URL must not contain a path: {}",
+                py_repr(raw)
+            ));
+        }
+        if parsed.port() == Some(0) {
+            return Err(format!("Invalid port in target: {}", py_repr(raw)));
+        }
+        let (host, is_ipv6) = match parsed.host() {
+            Some(url::Host::Ipv4(ip)) => (ip.to_string(), false),
+            Some(url::Host::Ipv6(ip)) => (ip.to_string(), true),
+            Some(url::Host::Domain(domain)) if is_valid_dns_hostname(domain) => {
+                (domain.to_string(), false)
+            }
+            _ => return Err(format!("Invalid target URL: {}", py_repr(raw))),
+        };
+        return Ok(ValidatedEndpoint {
+            scheme,
+            host,
+            is_ipv6,
+            port: parsed.port(),
+        });
+    }
+
+    if value.contains(['/', '?', '#', '@']) {
+        return Err(format!(
+            "Target host must not contain URL path, query, fragment, or userinfo: {}",
+            py_repr(raw)
+        ));
+    }
+    if let Some(inside_and_rest) = value.strip_prefix('[') {
+        let Some((inside, rest)) = inside_and_rest.split_once(']') else {
+            return Err(format!("Invalid bracketed host: {}", py_repr(raw)));
+        };
+        let ipv6 = inside
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("Invalid IPv6 address in target: {}", py_repr(raw)))?;
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            Some(parse_nonzero_port(port_str, raw)?)
+        } else {
+            return Err(format!("Invalid port in target: {}", py_repr(raw)));
+        };
+        return Ok(ValidatedEndpoint {
+            scheme: HttpScheme::Http,
+            host: ipv6.to_string(),
+            is_ipv6: true,
+            port,
+        });
+    }
+    if value.contains(']') {
+        return Err(format!("Invalid bracketed host: {}", py_repr(raw)));
+    }
+    let colons = value.matches(':').count();
+    if colons > 1 {
+        let ipv6 = value
+            .parse::<Ipv6Addr>()
+            .map_err(|_| format!("Invalid IPv6 address in target: {}", py_repr(raw)))?;
+        return Ok(ValidatedEndpoint {
+            scheme: HttpScheme::Http,
+            host: ipv6.to_string(),
+            is_ipv6: true,
+            port: None,
+        });
+    }
+    let (host_part, port) = if let Some((h, p)) = value.rsplit_once(':') {
+        (h, Some(parse_nonzero_port(p, raw)?))
+    } else {
+        (value, None)
+    };
+    if let Ok(ipv4) = host_part.parse::<Ipv4Addr>() {
+        return Ok(ValidatedEndpoint {
+            scheme: HttpScheme::Http,
+            host: ipv4.to_string(),
+            is_ipv6: false,
+            port,
+        });
+    }
+    if is_valid_dns_hostname(host_part) {
+        return Ok(ValidatedEndpoint {
+            scheme: HttpScheme::Http,
+            host: host_part.to_string(),
+            is_ipv6: false,
+            port,
+        });
+    }
+    Err(format!("Invalid target host: {}", py_repr(raw)))
+}
+
+pub fn format_target_url(host: &str, path: &str) -> Result<String, String> {
+    validate_connect_host(host)?.url_for_path(path)
+}
+
+fn split_scheme_host_and_port(
+    raw_target: &str,
+) -> Result<(HttpScheme, String, Option<u16>), TargetResolutionError> {
     let mut value = raw_target.trim().to_string();
     if value.is_empty() {
         return Err(TargetResolutionError(
@@ -83,69 +348,49 @@ fn split_host_and_port(raw_target: &str) -> Result<(String, Option<u16>), Target
         ));
     }
     if value.contains("://") {
-        let parsed = url::Url::parse(&value).map_err(|e| {
-            TargetResolutionError(format!("Invalid target URL {}: {e}", py_repr(raw_target)))
-        })?;
-        if parsed.scheme() != "http" && parsed.scheme() != "https" {
-            return Err(TargetResolutionError(format!(
-                "Unsupported URL scheme {} in target {}",
-                py_repr(parsed.scheme()),
-                py_repr(raw_target)
-            )));
-        }
-        let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-            TargetResolutionError(format!("Invalid target URL: {}", py_repr(raw_target)))
-        })?;
-        return Ok((host.trim_matches(['[', ']']).to_string(), parsed.port()));
+        let endpoint = validate_connect_host(&value).map_err(TargetResolutionError)?;
+        return Ok((endpoint.scheme, endpoint.host, endpoint.port));
     }
     // Python tolerates a single trailing slash on otherwise host-like input.
     if value.ends_with('/') && !value[..value.len() - 1].contains('/') {
         value.pop();
     }
     if value.starts_with('[') {
-        let closing = value.find(']').ok_or_else(|| {
-            TargetResolutionError(format!("Invalid bracketed host: {}", py_repr(raw_target)))
-        })?;
-        let host = value[1..closing].to_string();
-        let rest = &value[closing + 1..];
-        if rest.is_empty() {
-            return Ok((host, None));
-        }
-        if let Some(port) = rest
-            .strip_prefix(':')
-            .and_then(|p| p.parse::<u16>().ok())
-            .filter(|p| *p > 0)
-        {
-            return Ok((host, Some(port)));
-        }
-        return Err(TargetResolutionError(format!(
-            "Invalid port in target: {}",
-            py_repr(raw_target)
-        )));
+        let endpoint = validate_connect_host(&value).map_err(TargetResolutionError)?;
+        return Ok((HttpScheme::Http, endpoint.host, endpoint.port));
     }
     if value.matches(':').count() == 1 {
         let (host, port) = value.rsplit_once(':').unwrap();
         if port.bytes().all(|b| b.is_ascii_digit()) && !port.is_empty() {
-            let port = port.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
-                TargetResolutionError(format!("Invalid port in target: {}", py_repr(raw_target)))
-            })?;
-            return Ok((host.to_string(), Some(port)));
+            let port = parse_nonzero_port(port, raw_target).map_err(TargetResolutionError)?;
+            return Ok((HttpScheme::Http, host.to_string(), Some(port)));
         }
     }
-    Ok((value, None))
+    Ok((HttpScheme::Http, value, None))
 }
 
 fn parse_ip_literal(host: &str) -> Option<IpAddr> {
-    host.split('%').next()?.parse().ok()
+    host.parse().ok()
 }
 
-fn format_connect_host(host_or_ip: &str, port: Option<u16>) -> String {
-    let base = if host_or_ip.contains(':') && !host_or_ip.starts_with('[') {
-        format!("[{host_or_ip}]")
-    } else {
-        host_or_ip.to_string()
-    };
-    port.map_or(base.clone(), |port| format!("{base}:{port}"))
+fn format_resolved_connect_host(
+    scheme: HttpScheme,
+    ip: IpAddr,
+    hostname: Option<&str>,
+    port: Option<u16>,
+) -> String {
+    if scheme == HttpScheme::Https {
+        if let Some(domain) = hostname {
+            return ValidatedEndpoint {
+                scheme,
+                host: domain.to_string(),
+                is_ipv6: false,
+                port,
+            }
+            .connect_target();
+        }
+    }
+    ValidatedEndpoint::from_ip(scheme, ip, port).connect_target()
 }
 
 pub fn build_hostname_candidates(name: &str) -> Vec<String> {
@@ -227,7 +472,7 @@ pub async fn resolve_single_device_host(
             )));
         }
     }
-    let (host_only, port) = split_host_and_port(cleaned)?;
+    let (scheme, host_only, port) = split_scheme_host_and_port(cleaned)?;
     if let Some(ip) = parse_ip_literal(&host_only) {
         vlog(
             verbose,
@@ -235,7 +480,8 @@ pub async fn resolve_single_device_host(
         );
         return Ok(ResolvedHost {
             input_target: cleaned.to_string(),
-            connect_host: format_connect_host(&host_only, port),
+            scheme,
+            connect_host: format_resolved_connect_host(scheme, ip, None, port),
             ip: ip.to_string(),
             port,
             hostname: None,
@@ -248,13 +494,14 @@ pub async fn resolve_single_device_host(
             py_repr(raw_target)
         )));
     }
-    let lookup_port = port.unwrap_or(80);
+    let lookup_port = port.unwrap_or(scheme.default_port());
     for candidate in &candidates {
         if let Ok(addresses) = lookup_host((candidate.as_str(), lookup_port)).await {
             let mut addresses: Vec<_> = addresses.collect();
             addresses.sort_by_key(|addr| if addr.is_ipv4() { 0 } else { 1 });
             if let Some(address) = addresses.into_iter().find(|addr| addr.is_ipv4()) {
-                let ip = address.ip().to_string();
+                let ip_addr = address.ip();
+                let ip = ip_addr.to_string();
                 let via = if candidate != cleaned {
                     format!(" (via hostname {})", py_repr(candidate))
                 } else {
@@ -266,7 +513,13 @@ pub async fn resolve_single_device_host(
                 );
                 return Ok(ResolvedHost {
                     input_target: cleaned.to_string(),
-                    connect_host: format_connect_host(&ip, port),
+                    scheme,
+                    connect_host: format_resolved_connect_host(
+                        scheme,
+                        ip_addr,
+                        Some(candidate.as_str()),
+                        port,
+                    ),
                     ip,
                     port,
                     hostname: Some(candidate.clone()),
@@ -277,7 +530,8 @@ pub async fn resolve_single_device_host(
     for candidate in &candidates {
         if let Ok(addresses) = lookup_host((candidate.as_str(), lookup_port)).await {
             if let Some(address) = addresses.into_iter().next() {
-                let ip = address.ip().to_string();
+                let ip_addr = address.ip();
+                let ip = ip_addr.to_string();
                 let via = if candidate != cleaned {
                     format!(" (via hostname {})", py_repr(candidate))
                 } else {
@@ -289,7 +543,13 @@ pub async fn resolve_single_device_host(
                 );
                 return Ok(ResolvedHost {
                     input_target: cleaned.to_string(),
-                    connect_host: format_connect_host(&ip, port),
+                    scheme,
+                    connect_host: format_resolved_connect_host(
+                        scheme,
+                        ip_addr,
+                        Some(candidate.as_str()),
+                        port,
+                    ),
                     ip,
                     port,
                     hostname: Some(candidate.clone()),
@@ -335,7 +595,7 @@ pub fn read_csv_rows(path: &str) -> Result<(Vec<String>, Vec<CsvRow>), TargetRes
         .map(str::to_string)
         .collect::<Vec<_>>();
     let mut rows = Vec::new();
-    for record in reader.records() {
+    for (row_index, record) in reader.records().enumerate() {
         let record = record
             .map_err(|e| TargetResolutionError(format!("Failed to read CSV file {path}: {e}")))?;
         let row = headers
@@ -343,6 +603,14 @@ pub fn read_csv_rows(path: &str) -> Result<(Vec<String>, Vec<CsvRow>), TargetRes
             .enumerate()
             .map(|(index, key)| (key.clone(), record.get(index).unwrap_or("").to_string()))
             .collect::<BTreeMap<_, _>>();
+        if let Some(raw_ip) = row.get("ip").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            validate_connect_host(raw_ip).map_err(|reason| {
+                TargetResolutionError(format!(
+                    "Invalid device host/IP in CSV file {path} (row {}): {reason}",
+                    row_index + 2
+                ))
+            })?;
+        }
         rows.push(row);
     }
     Ok((headers, rows))
@@ -488,5 +756,112 @@ mod tests {
             .0
             .contains("CSV file not found"));
         assert!(classify_target("./missing_list").is_err());
+    }
+
+    #[tokio::test]
+    async fn preserves_https_scheme_and_ports_without_downgrade() {
+        let https_default = resolve_single_device_host("https://192.168.50.34/", false)
+            .await
+            .unwrap();
+        assert_eq!(https_default.scheme, HttpScheme::Https);
+        assert_eq!(https_default.connect_host, "https://192.168.50.34");
+        assert_eq!(
+            format_target_url(&https_default.connect_host, "/shelly").unwrap(),
+            "https://192.168.50.34/shelly"
+        );
+
+        let https_port = resolve_single_device_host("https://192.168.50.34:8443/", false)
+            .await
+            .unwrap();
+        assert_eq!(https_port.scheme, HttpScheme::Https);
+        assert_eq!(https_port.connect_host, "https://192.168.50.34:8443");
+
+        let https_v6 = resolve_single_device_host("https://[fd00::1]:8443/", false)
+            .await
+            .unwrap();
+        assert_eq!(https_v6.scheme, HttpScheme::Https);
+        assert_eq!(https_v6.connect_host, "https://[fd00::1]:8443");
+
+        let https_localhost = resolve_single_device_host("https://localhost:8443", false)
+            .await
+            .unwrap();
+        assert_eq!(https_localhost.scheme, HttpScheme::Https);
+        assert_eq!(https_localhost.connect_host, "https://localhost:8443");
+    }
+
+    #[test]
+    fn validate_connect_host_accepts_valid_endpoints_and_rejects_injection() {
+        assert_eq!(
+            validate_connect_host("fd00::1")
+                .unwrap()
+                .url_for_path("/shelly")
+                .unwrap(),
+            "http://[fd00::1]/shelly"
+        );
+        assert_eq!(
+            validate_connect_host("shelly_plug-01.local:8080")
+                .unwrap()
+                .url_for_path("/rpc/Shelly.GetStatus")
+                .unwrap(),
+            "http://shelly_plug-01.local:8080/rpc/Shelly.GetStatus"
+        );
+        assert_eq!(
+            validate_connect_host("https://shelly.iot.lan:8443/")
+                .unwrap()
+                .url_for_path("/shelly")
+                .unwrap(),
+            "https://shelly.iot.lan:8443/shelly"
+        );
+
+        for bad in [
+            "",
+            "192.168.1.50/admin",
+            "192.168.1.50:8080/admin?x=",
+            "192.168.1.50?stage=beta",
+            "192.168.1.50#frag",
+            "admin:secret@192.168.1.50",
+            "http://admin:secret@192.168.1.50",
+            "http://@192.168.1.50",
+            "http://192.168.1.50/rpc/Shelly.Reboot",
+            "https://192.168.1.50/?x=1",
+            "https://192.168.1.50/#frag",
+            "http://192.168.1.50\\",
+            "ftp://192.168.1.50",
+            "192.168.1.50:0",
+            "http://192.168.1.50:0",
+            "192.168.1.50:70000",
+            "192.168.1.50:abc",
+            "192.168.1.999",
+            "[::1%/../../evil]:8080",
+            "bad host",
+            "192.168.1.50\r\nX-Injected: 1",
+        ] {
+            assert!(
+                validate_connect_host(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn read_csv_rows_validates_ip_column_against_ssrf_injection() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_csv = dir.path().join("valid.csv");
+        std::fs::write(
+            &valid_csv,
+            "ip,name\n192.168.1.10,Plug\nfd00::1,IPv6Plug\nhttps://shelly.local:8443,TlsPlug\n,MissingIp\n",
+        )
+        .unwrap();
+        let (_, rows) = read_csv_rows(valid_csv.to_str().unwrap()).unwrap();
+        assert_eq!(rows.len(), 4);
+
+        let poisoned_csv = dir.path().join("poisoned.csv");
+        std::fs::write(
+            &poisoned_csv,
+            "ip,name\n192.168.1.10,Ok\ninternal.lan:8080/admin/delete?x=,Injected\n",
+        )
+        .unwrap();
+        let err = read_csv_rows(poisoned_csv.to_str().unwrap()).unwrap_err();
+        assert!(err.0.contains("row 3"), "unexpected error: {}", err.0);
     }
 }

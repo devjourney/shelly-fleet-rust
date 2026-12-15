@@ -51,6 +51,15 @@ pub async fn fetch_ble_report_row(
     row: &CsvRow,
     proxy_exception_key: Option<&str>,
 ) -> FlatRow {
+    fetch_ble_report_row_with_options(client, row, proxy_exception_key, false).await
+}
+
+pub async fn fetch_ble_report_row_with_options(
+    client: &RpcClient,
+    row: &CsvRow,
+    proxy_exception_key: Option<&str>,
+    flag_observer: bool,
+) -> FlatRow {
     let mut out = FlatRow::new();
     for (key, value) in [
         ("ip", json!(row_value(row, "ip").trim())),
@@ -98,7 +107,10 @@ pub async fn fetch_ble_report_row(
         "auth_required".into(),
         json!(auth || config_result.auth_required),
     );
+    let mut observer_enabled = false;
+    let mut config_check_ok = true;
     if !config_result.error.is_empty() {
+        config_check_ok = false;
         errors.push(format!("BLE.GetConfig: {}", config_result.error));
     } else {
         let config = as_dict(config_result.payload.as_ref());
@@ -117,10 +129,9 @@ pub async fn fetch_ble_report_row(
         }
         let observer = as_dict(config.get("observer"));
         if observer.contains_key("enable") {
-            out.insert(
-                "ble.observer.enable".into(),
-                observer.get("enable").cloned().unwrap_or(json!("")),
-            );
+            let value = observer.get("enable").cloned().unwrap_or(json!(""));
+            observer_enabled = is_true_like(Some(&value));
+            out.insert("ble.observer.enable".into(), value);
         }
     }
     let mut auth_seen = auth || config_result.auth_required;
@@ -264,8 +275,10 @@ pub async fn fetch_ble_report_row(
             );
         }
     }
-    if script_check_ok {
-        if !ble_script_running {
+    let proxy_active = ble_script_running || (flag_observer && observer_enabled);
+    let compliance_inputs_ok = script_check_ok && (!flag_observer || config_check_ok);
+    if compliance_inputs_ok {
+        if !proxy_active {
             out.insert("ble_proxy.compliant".into(), json!(true));
         } else if proxy_exception_key.is_none() {
             out.insert("ble_proxy.compliant".into(), json!(false));
@@ -290,5 +303,60 @@ mod tests {
         assert!(is_ble_script_name("BLE proxy"));
         assert!(!is_ble_script_name("troublesome"));
         assert!(!is_ble_script_name("bleproxy"));
+    }
+
+    #[tokio::test]
+    async fn flag_observer_marks_active_ble_observer_non_compliant_without_exception() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let body = if path.starts_with("/rpc/Shelly.ListMethods") {
+                    r#"{"methods":["Shelly.ListMethods","BLE.GetConfig","Script.List"]}"#
+                } else if path.starts_with("/rpc/BLE.GetConfig") {
+                    r#"{"enable":true,"rpc":{"enable":false},"observer":{"enable":true}}"#
+                } else if path.starts_with("/rpc/Script.List") {
+                    r#"{"scripts":[{"id":1,"name":"bleproxy","running":true}]}"#
+                } else {
+                    r#"{}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let raw_client = crate::cli::build_client(2.0, Some(2.0), Some(2.0)).unwrap();
+        let client = RpcClient::new(raw_client, None, false);
+        let row = CsvRow::from([
+            ("ip".into(), format!("127.0.0.1:{port}")),
+            ("name".into(), "Plug".into()),
+            ("version".into(), "2.0.0".into()),
+            ("generation".into(), "Gen2".into()),
+        ]);
+
+        let default_res = fetch_ble_report_row(&client, &row, None).await;
+        assert_eq!(default_res.get("ble.observer.enable"), Some(&json!(true)));
+        assert_eq!(default_res.get("ble_proxy.compliant"), Some(&json!(true)));
+
+        let strict_res = fetch_ble_report_row_with_options(&client, &row, None, true).await;
+        assert_eq!(strict_res.get("ble_proxy.compliant"), Some(&json!(false)));
     }
 }

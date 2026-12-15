@@ -1,6 +1,8 @@
 use clap::{error::ErrorKind, CommandFactory, Parser};
 use serde_json::Value;
-use shelly_common::cli::FleetArgs;
+use shelly_common::cli::{
+    parse_non_negative_duration_secs, parse_positive_duration_secs, FleetArgs,
+};
 use shelly_common::concurrency::gather_limited;
 use shelly_common::constants::{DEFAULT_RPC_CONCURRENCY, UPDATE_OUTPUT_HEADERS};
 use shelly_common::csvio::write_flat_stdout;
@@ -26,18 +28,20 @@ struct Cli {
     /// Authorize and trigger Shelly.Update(stage=stable) when an update is available
     #[arg(long)]
     apply_update: bool,
-    #[arg(long, default_value_t = 10.0)]
+    #[arg(long, default_value_t = 10.0, value_parser = parse_non_negative_duration_secs)]
     update_initial_wait: f64,
-    #[arg(long, default_value_t = 5.0)]
+    #[arg(long, default_value_t = 5.0, value_parser = parse_positive_duration_secs)]
     update_poll_interval: f64,
-    #[arg(long, default_value_t = 300.0)]
+    #[arg(long, default_value_t = 300.0, value_parser = parse_positive_duration_secs)]
     update_wait_timeout: f64,
 }
 
 fn validate(cli: &Cli) {
-    let error = if cli.update_poll_interval <= 0.0 {
+    let error = if !cli.update_initial_wait.is_finite() || cli.update_initial_wait < 0.0 {
+        Some("--update-initial-wait must be >= 0")
+    } else if !cli.update_poll_interval.is_finite() || cli.update_poll_interval <= 0.0 {
         Some("--update-poll-interval must be > 0")
-    } else if cli.update_wait_timeout <= 0.0 {
+    } else if !cli.update_wait_timeout.is_finite() || cli.update_wait_timeout <= 0.0 {
         Some("--update-wait-timeout must be > 0")
     } else {
         None

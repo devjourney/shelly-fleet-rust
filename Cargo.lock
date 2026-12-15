@@ -92,14 +92,10 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "backup-device"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "chrono",
  "clap",
  "serde_json",
- "sha2",
  "shelly-common",
  "tokio",
- "zip",
 ]
 
 [[package]]
@@ -1237,14 +1233,10 @@ dependencies = [
 name = "restore-device"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
- "chrono",
  "clap",
  "serde_json",
- "sha2",
  "shelly-common",
  "tokio",
- "zip",
 ]
 
 [[package]]

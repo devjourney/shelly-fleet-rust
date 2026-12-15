@@ -70,17 +70,20 @@ All inspection and configuration utilities (`get-status`, `check-for-update`, `w
 
 `backup-device` and `restore-device` use the same `target` resolution for a single device (and reject CSV files).
 
-Single-device targets also accept:
+Single-device targets (and `ip` entries in inventory CSV files) also accept:
 
-- An `http://` or `https://` URL (e.g. `http://192.168.1.50` or `http://192.168.1.50:80/`)
+- An `http://` or `https://` authority-only URL (e.g. `http://192.168.1.50`, `https://192.168.1.50`, or `https://shellyplug.local:8443/`)
 - A `host:port` form (e.g. `192.168.1.50:8080` or `shellyplug.local:80`)
 - A bracketed IPv6 address, optionally with a port (e.g. `[fd00::1]` or `[fd00::1]:80`)
+
+When using `https://` targets, all RPC utilities support `--tls-ca <PEM_PATH>` to trust a custom/internal CA bundle or `--insecure` to skip certificate verification for self-signed device certificates. Target URLs and CSV `ip` values must specify only a host/IP (with optional scheme and port) and must not include URL paths, query strings, fragments, or userinfo.
 
 ### Output & verbose mode (`-v` / `--verbose`)
 
 - **stdout** carries strictly primary data (CSV rows with header, or saved/restored backup result). The one exception is `update-time-settings --list-timezones`, which prints plain timezone names (one per line) to stdout.
 - **stderr** carries human-readable status summaries (`Checked N device(s): ...`), live progress, and `Encountered errors for K device(s):` reports formatted with `ip (name)` device labels.
 - **`-v` / `--verbose`** prints `[verbose]` diagnostics to **stderr**, including target/DNS resolution, `/shelly` identification, HTTP/digest-auth status details, per-device summaries, and reboot/chunk progress.
+- **`--sanitize-csv`** (or `SHELLY_SANITIZE_CSV=1`) prefixes spreadsheet formula-triggering cells (`=`, `+`, `@`, tab/CR/LF, and non-numeric `-`) with `'` in CSV output to protect against CSV formula injection when opening reports in spreadsheet software.
 
 ### Exit codes and errors
 
@@ -96,10 +99,13 @@ For all scripts that communicate with password-protected devices (`get-status`, 
 - `--password` is **optional**, with one exception: `restore-device` requires a password (via `--password` or `SHELLY_PWD`) when the backup archive has device authentication enabled; see [14) restore-device](#14-restore-device).
 - If `--password` is provided on the command line, it is used for all authenticated requests.
 - If `--password` is omitted, the script checks the `SHELLY_PWD` environment variable and uses it if set.
+- HTTP Digest authentication requires `SHA-256` with `qop=auth` by default (preventing MD5 and legacy RFC 2069 downgrade attacks). Pass `--allow-legacy-md5-digest` only if you intentionally need to communicate with an endpoint that only offers `MD5` (still with `qop=auth`).
 
 ```bash
 export SHELLY_PWD='YOUR_PASSWORD'
 ```
+
+All fleet RPC utilities (`get-status`, `check-for-update`, `wifi-report`, `cloud-report`, `disable-cloud`, `matter-report`, `disable-matter`, `modbus-report`, `disable-modbus`, `ble-report`, `mqtt-report`, `survey-methods`, `devices-by-methods-report`, `update-time-settings`) also accept the shared `--tls-ca`, `--insecure`, `--allow-legacy-md5-digest`, and `--sanitize-csv` options described above (`backup-device` and `restore-device` accept `--tls-ca`, `--insecure`, and `--allow-legacy-md5-digest`).
 
 ---
 
@@ -130,6 +136,8 @@ scan-subnet 192.168.10.0/24 --verbose > devices.csv
   - `--timeout` (default `1.5`)
   - `--connect-timeout` (default `0.75`)
   - `--read-timeout` (default: `--timeout`)
+  - `--max-hosts` (default `65536`; `0` to disable the subnet size limit)
+  - `--sanitize-csv` (or `SHELLY_SANITIZE_CSV=1`)
   - `-v`, `--verbose`
 
 ### Output CSV columns
@@ -178,9 +186,12 @@ scan-mdns devices.csv --browse-time 7.5 --verbose
   - `--timeout` (default `4.0`)
   - `--connect-timeout` (default: `--timeout`)
   - `--read-timeout` (default: `--timeout`)
+  - `--sanitize-csv` (or `SHELLY_SANITIZE_CSV=1`)
   - `-v`, `--verbose`
 
 ### Limitations (compared with `scan-subnet`)
+
+- Non-unicast IPv4 addresses advertised via mDNS (loopback, unspecified, multicast, broadcast) and port `0` are ignored.
 
 - mDNS is link-local multicast: it only finds devices on the same L2 segment (unless an mDNS reflector is configured) and returns every advertised device regardless of subnet.
 - Multicast over Wi-Fi is lossy. Short browse windows can miss slow responders; if device counts vary between runs, increase `--browse-time`, or use `scan-subnet` for an exhaustive inventory.
@@ -305,7 +316,7 @@ Error rows keep the same columns with the failure recorded in an additional `err
 ### Runtime behavior notes
 
 - Gen1 devices are not supported by `Shelly.CheckForUpdate`; they are reported as per-device errors (`Shelly.CheckForUpdate not supported on Gen1 devices`) and skipped
-- Queries `/shelly` live on each device to read its current running firmware version and name (ignoring any stale `version` value stored in an older input CSV), and re-reads `/shelly` after `--apply-update` completes to report the updated firmware version
+- Queries `/shelly` live on each device to read its current running firmware version and name (ignoring any stale `version` value stored in an older input CSV), and re-reads `/shelly` after `--apply-update` completes to verify that the running firmware version actually changed from the pre-update version (when known) before marking the device `updated`
 - Progress is emitted to stderr as each device completes, e.g. `[12/64] 192.168.1.40 (Kitchen Light): updated (2.0.1 -> 2.2.0)`
 - Output CSV on stdout always includes headers and rows for any devices that still have updates available
 - Summary counts and any errors are printed to stderr at the end
@@ -768,7 +779,7 @@ For example:
 20261128-083000_192-168-1-50_Living_Room_Plug_1-7-1.zip
 ```
 
-If `--encrypt` is specified, `Sys.CreateBackup?encrypt=true` is used and the generated AES-128 decryption key is written alongside the archive as `<backup_filename>.key` (permissions `0600`).
+If `--encrypt` is specified, `Sys.CreateBackup?encrypt=true` is used and the generated AES-128 decryption key is written alongside the archive as `<backup_filename>.key` (permissions `0600`). Note that `--encrypt` protects the backup archive *at rest*: over unencrypted `http://`, the device returns the generated decryption key in plaintext JSON in transit (and `restore-device` transmits decryption keys and `Shelly.SetAuth` `HA1` digests over the transport connection). Use `https://` targets (with `--tls-ca` or `--insecure` as appropriate) whenever traversing untrusted network segments.
 
 ### Usage
 
@@ -805,17 +816,20 @@ backup-device 192.168.1.50 output/backup \
   - `output_dir` (folder path where the backup `.zip` file will be saved; created, including parent directories, if it does not exist)
 - optional auth/transport:
   - `--password` (falls back to `SHELLY_PWD` if omitted)
+  - `--allow-legacy-md5-digest` (permit weak MD5 HTTP Digest challenges with `qop=auth`)
+  - `--tls-ca` (custom CA certificate PEM file for `https://` targets)
+  - `--insecure` (skip TLS certificate verification for `https://` targets)
   - `--timeout` (default `15.0`)
   - `--connect-timeout` (default: `--timeout`)
   - `--read-timeout` (default: `--timeout`)
   - `-v`, `--verbose`
 - backup/reboot behavior:
-  - `--encrypt` (request AES-128 encrypted archive and save `<backup>.key`)
+  - `--encrypt` (request AES-128 encrypted archive at rest and save `<backup>.key`)
   - `--reboot-delay-ms` (default `1000`)
   - `--reboot-initial-wait` (default `8.0`)
   - `--reboot-poll-interval` (default `3.0`)
   - `--reboot-wait-timeout` (default `180.0`)
-  - `--chunk-size` (default `1024`)
+  - `--chunk-size` (default `1024`; valid range `1` to `1048576`)
 
 ### Runtime behavior notes
 
@@ -884,6 +898,9 @@ restore-device 192.168.1.50 \
   - `backup_zip` (path to the `.zip` backup file; `<backup_zip>.key` is inferred automatically when encrypted)
 - optional auth/transport:
   - `--password` (falls back to `SHELLY_PWD` if omitted)
+  - `--allow-legacy-md5-digest` (permit weak MD5 HTTP Digest challenges with `qop=auth`)
+  - `--tls-ca` (custom CA certificate PEM file for `https://` targets)
+  - `--insecure` (skip TLS certificate verification for `https://` targets)
   - `--timeout` (default `15.0`)
   - `--connect-timeout` (default: `--timeout`)
   - `--read-timeout` (default: `--timeout`)
@@ -892,7 +909,7 @@ restore-device 192.168.1.50 \
   - `--reboot-initial-wait` (default `8.0`)
   - `--reboot-poll-interval` (default `3.0`)
   - `--reboot-wait-timeout` (default `180.0`)
-  - `--chunk-size` (default `1024`)
+  - `--chunk-size` (default `1024`; valid range `1` to `1048576`)
 
 ### Runtime behavior notes
 
@@ -915,7 +932,7 @@ Devices whose `Shelly.ListMethods` response omits `BLE.GetConfig` (or Gen1 devic
 
 - If `--proxy-exception-key` is **omitted**, any device running a BLE proxy script is reported as out of compliance (`ble_proxy.compliant=False`).
 - If `--proxy-exception-key <key>` is **provided**, a device running a BLE proxy script is compliant (`True`) only when `<key>` exists in KVS and contains `1` or `true` (case-insensitive string, integer `1`, or boolean `True`). Missing keys (Shelly KVS error code `-105`, or an HTTP `404` response, which is treated as key-not-found) or any other value mark the running proxy as non-compliant (`False`) without treating the missing key as an RPC error.
-- A BLE proxy script is any script whose name contains `ble` as a standalone token (delimited by non-alphanumeric characters, e.g. `aioshelly_ble_integration` or `BLE proxy`); the match is not tied to a specific script name.
+- A BLE proxy script is any script whose name contains `ble` as a standalone token (delimited by non-alphanumeric characters, e.g. `aioshelly_ble_integration` or `BLE proxy`); the match is not tied to a specific script name. Note that this is a cooperative naming-convention audit rather than an enforcement check (it does not inspect script source code or match compound names such as `bleproxy`). Pass `--flag-observer` to also require the exception key when `ble.observer.enable=True`.
 - If the script check itself fails (`Script.List` errors or the `running` state cannot be determined), or a non-`-105` KVS error occurs when `--proxy-exception-key` is provided, `ble_proxy.compliant` is left **blank** for that device and the problem is recorded in the `error` column; such rows are excluded by `--non-compliant-only`.
 
 ### Output CSV columns
@@ -959,6 +976,7 @@ ble-report 192.168.1.50 --proxy-exception-key is_ble_proxy --verbose
 - optional:
   - `--password` (falls back to `SHELLY_PWD` if omitted)
   - `--proxy-exception-key` (KVS key name granting a compliance exception when set to `1` or `true`, e.g. `is_ble_proxy`)
+  - `--flag-observer` (treat `ble.observer.enable=true` as active BLE proxy/observer activity in compliance checks)
   - `--non-compliant-only` (only include rows where `ble_proxy.compliant` is `False`)
   - `--timeout` (default `4.0`)
   - `--connect-timeout` (default: `--timeout`)

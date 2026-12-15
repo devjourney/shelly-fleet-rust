@@ -1,6 +1,6 @@
 use clap::Parser;
 use serde_json::Value;
-use shelly_common::ble::{fetch_ble_report_row, BLE_UNSUPPORTED_ERROR};
+use shelly_common::ble::{fetch_ble_report_row_with_options, BLE_UNSUPPORTED_ERROR};
 use shelly_common::cli::FleetArgs;
 use shelly_common::concurrency::gather_limited;
 use shelly_common::constants::DEFAULT_RPC_CONCURRENCY;
@@ -9,7 +9,7 @@ use shelly_common::json_utils::py_repr_value;
 use shelly_common::output::{
     flat_device_errors, format_device_label, print_device_errors, print_error, print_status, vlog,
 };
-use shelly_common::reports::row_is_false;
+use shelly_common::reports::{row_is_false, row_is_true};
 use shelly_common::targets::load_target_devices;
 use std::process::ExitCode;
 
@@ -43,6 +43,9 @@ struct Cli {
     /// KVS key indicating permission to operate as a Bluetooth proxy
     #[arg(long)]
     proxy_exception_key: Option<String>,
+    /// Treat ble.observer.enable=true as active BLE proxy/observer activity in compliance checks
+    #[arg(long)]
+    flag_observer: bool,
     /// Only output rows where ble_proxy.compliant is False
     #[arg(long)]
     non_compliant_only: bool,
@@ -86,7 +89,9 @@ async fn main() -> ExitCode {
     let results = gather_limited(rows.into_iter().enumerate(), DEFAULT_RPC_CONCURRENCY, |(index, row)| {
         let client = &client; let key = key.clone();
         async move {
-            let result = fetch_ble_report_row(client, &row, key.as_deref()).await;
+            let result =
+                fetch_ble_report_row_with_options(client, &row, key.as_deref(), cli.flag_observer)
+                    .await;
             let label = format_device_label(result.get("ip").and_then(Value::as_str), result.get("name").and_then(Value::as_str));
             let error = result.get("error").and_then(Value::as_str).unwrap_or("");
             if error == BLE_UNSUPPORTED_ERROR { vlog(client.verbose, &format!("[{}/{}] {label}: {error}", index + 1, total)); }
@@ -136,6 +141,24 @@ async fn main() -> ExitCode {
         String::new()
     };
     print_status(&format!("Checked {} device(s): {ok} ok ({running} BLE proxy running, {non_compliant} non-compliant), {unsupported} unsupported, {} error(s){note}", results.len(), errors.len()));
+    if !cli.flag_observer {
+        let observer_unflagged = results
+            .iter()
+            .filter(|r| {
+                r.get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .is_empty()
+                    && row_is_true(r, "ble.observer.enable")
+                    && r.get("ble_script.running").and_then(Value::as_bool) != Some(true)
+            })
+            .count();
+        if observer_unflagged > 0 {
+            print_status(&format!(
+                "Note: {observer_unflagged} device(s) have ble.observer.enable=True without a detected 'ble' script; pass --flag-observer to require an exception key for active BLE observers"
+            ));
+        }
+    }
     print_device_errors(&errors);
     ExitCode::SUCCESS
 }

@@ -31,7 +31,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler); t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
 target=f'127.0.0.1:{server.server_port}'
 a=subprocess.run([str(PY/'.venv/bin/python'),str(PY/'wifi-report.py'),target,'--password',FIXTURE_PASSWORD],capture_output=True)
-b=subprocess.run([str(RS/'wifi-report'),target,'--password',FIXTURE_PASSWORD],capture_output=True)
+if ALG=='MD5':
+ rejected=subprocess.run([str(RS/'wifi-report'),target,'--password',FIXTURE_PASSWORD],capture_output=True)
+ assert rejected.returncode!=0 and b'weak MD5' in rejected.stderr,rejected
+rs_extra=['--allow-legacy-md5-digest'] if ALG=='MD5' else []
+b=subprocess.run([str(RS/'wifi-report'),target,'--password',FIXTURE_PASSWORD,*rs_extra],capture_output=True)
 print('ALG',ALG,'PY',a.returncode,a.stdout.decode(),a.stderr.decode(),'RS',b.returncode,b.stdout.decode(),b.stderr.decode(),sep='\n')
 server.shutdown();server.server_close();t.join()
 if a.stdout!=b.stdout or a.stderr!=b.stderr or a.returncode!=b.returncode: sys.exit(1)

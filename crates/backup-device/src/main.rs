@@ -4,15 +4,18 @@ use std::process::ExitCode;
 use clap::{error::ErrorKind, CommandFactory, Parser};
 use serde_json::{json, Value};
 use shelly_common::backup::{
-    build_backup_filename, download_backup_chunks, fetch_device_metadata, required_methods,
-    resolve_device_ip, validate_backup_zip, wait_for_post_reboot_backup,
+    build_backup_filename, download_backup_chunks, ensure_safe_backup_output_path,
+    fetch_device_metadata, required_methods, resolve_device_ip, validate_backup_zip,
+    wait_for_post_reboot_backup,
 };
-use shelly_common::cli::DeviceArgs;
+use shelly_common::cli::{
+    parse_non_negative_duration_secs, parse_positive_duration_secs, DeviceArgs,
+};
 use shelly_common::configuration::RebootOptions;
 use shelly_common::constants::*;
 use shelly_common::output::{format_device_label, print_error, print_status};
 use shelly_common::rpc::{
-    extract_rpc_error_detail, fetch_supported_methods, is_v2_or_newer_firmware, RpcClient,
+    extract_rpc_error_detail, fetch_supported_methods, is_v2_or_newer_firmware,
 };
 use shelly_common::targets::resolve_single_device_host;
 
@@ -27,29 +30,29 @@ struct Cli {
     common: DeviceArgs,
     /// Directory path where the backup .zip file will be saved
     output_dir: PathBuf,
-    /// Request an AES-128 encrypted backup and save its key alongside the archive
+    /// Request an AES-128 encrypted backup at rest and save its key alongside the archive (note: over http://, the device returns the key in plaintext in transit; use https:// on untrusted networks)
     #[arg(long)]
     encrypt: bool,
     #[arg(long, default_value_t = DEFAULT_BACKUP_REBOOT_DELAY_MS)]
     reboot_delay_ms: u64,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_INITIAL_WAIT)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_INITIAL_WAIT, value_parser = parse_non_negative_duration_secs)]
     reboot_initial_wait: f64,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_POLL_INTERVAL)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_POLL_INTERVAL, value_parser = parse_positive_duration_secs)]
     reboot_poll_interval: f64,
-    #[arg(long, default_value_t = DEFAULT_BACKUP_WAIT_TIMEOUT)]
+    #[arg(long, default_value_t = DEFAULT_BACKUP_WAIT_TIMEOUT, value_parser = parse_positive_duration_secs)]
     reboot_wait_timeout: f64,
     #[arg(long, default_value_t = DEFAULT_BACKUP_CHUNK_SIZE)]
     chunk_size: usize,
 }
 
 fn validate(cli: &Cli) {
-    let error = if cli.chunk_size == 0 {
-        Some("--chunk-size must be a positive integer")
-    } else if cli.reboot_poll_interval <= 0.0 {
+    let error = if cli.chunk_size == 0 || cli.chunk_size > MAX_BACKUP_CHUNK_SIZE {
+        Some("--chunk-size must be between 1 and 1048576")
+    } else if !cli.reboot_poll_interval.is_finite() || cli.reboot_poll_interval <= 0.0 {
         Some("--reboot-poll-interval must be > 0")
-    } else if cli.reboot_wait_timeout <= 0.0 {
+    } else if !cli.reboot_wait_timeout.is_finite() || cli.reboot_wait_timeout <= 0.0 {
         Some("--reboot-wait-timeout must be > 0")
-    } else if cli.reboot_initial_wait < 0.0 {
+    } else if !cli.reboot_initial_wait.is_finite() || cli.reboot_initial_wait < 0.0 {
         Some("--reboot-initial-wait must be >= 0")
     } else {
         None
@@ -72,13 +75,7 @@ async fn backup(cli: &Cli) -> Result<PathBuf, String> {
             cli.output_dir.display()
         )
     })?;
-    let password = cli.common.resolved_password();
-    let raw_client = cli
-        .common
-        .timeouts
-        .build_client()
-        .map_err(|e| e.to_string())?;
-    let client = RpcClient::new(raw_client, password, cli.common.verbose);
+    let client = cli.common.rpc_client()?;
     print_status(&format!("Connecting to {host}..."));
     let metadata = fetch_device_metadata(&client, &host).await?;
     let nonce = is_v2_or_newer_firmware(&metadata.version);
@@ -182,7 +179,7 @@ async fn backup(cli: &Cli) -> Result<PathBuf, String> {
     validate_backup_zip(&archive)?;
 
     let filename = build_backup_filename(&device_ip, &metadata.friendly_name, &metadata.version);
-    let path = cli.output_dir.join(filename);
+    let path = ensure_safe_backup_output_path(&cli.output_dir, &filename)?;
     std::fs::write(&path, archive)
         .map_err(|e| format!("Failed to save backup '{}': {e}", path.display()))?;
     if let Some(key) = encryption_key {

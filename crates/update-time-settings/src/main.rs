@@ -6,7 +6,8 @@ use shelly_common::constants::DEFAULT_RPC_CONCURRENCY;
 use shelly_common::csvio::write_flat_stdout;
 use shelly_common::json_utils::{py_repr_value, py_value};
 use shelly_common::output::{
-    flat_device_errors, format_device_label, print_device_errors, print_error, print_status, vlog,
+    flat_device_errors, format_device_label, print_device_errors, print_error, print_status,
+    sanitize_terminal_text, vlog,
 };
 use shelly_common::targets::load_target_devices;
 use shelly_common::time_settings::{
@@ -117,7 +118,7 @@ async fn main() -> ExitCode {
         return match list_timezones(&client, &rows).await {
             Ok((list, label)) => {
                 for timezone in &list {
-                    println!("{timezone}");
+                    println!("{}", sanitize_terminal_text(timezone));
                 }
                 print_status(&format!(
                     "Listed {} supported timezone(s) from {label}",

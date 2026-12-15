@@ -4,21 +4,87 @@
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::constants::SHELLY_SANITIZE_CSV_ENV_VAR;
 use crate::json_utils::py_value;
 use crate::types::{CsvRow, FlatRow};
 
-fn write_rows<W: Write>(
+static SANITIZE_CSV_ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_csv_sanitization() {
+    SANITIZE_CSV_ENABLED.store(true, Ordering::Relaxed);
+}
+
+pub fn is_csv_sanitization_enabled() -> bool {
+    SANITIZE_CSV_ENABLED.load(Ordering::Relaxed)
+        || std::env::var(SHELLY_SANITIZE_CSV_ENV_VAR)
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+}
+
+/// Prefixes spreadsheet formula-triggering cells (`=`, `+`, `@`, `\t`, `\r`, `\n`,
+/// and non-numeric `-`) with `'` to mitigate CSV formula injection (CWE-1236).
+pub fn sanitize_csv_field(value: &str) -> String {
+    if value.is_empty() {
+        return String::new();
+    }
+    let trimmed = value.trim_start_matches(' ');
+    let needs_prefix = if value.starts_with(['=', '+', '@', '\t', '\r', '\n'])
+        || trimmed.starts_with(['=', '+', '@', '\t', '\r', '\n'])
+    {
+        true
+    } else if trimmed.starts_with('-') {
+        trimmed
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .is_none()
+    } else {
+        false
+    };
+    if needs_prefix {
+        format!("'{value}")
+    } else {
+        value.to_string()
+    }
+}
+
+fn write_rows_with_options<W: Write>(
     mut w: csv::Writer<W>,
     headers: &[&str],
     rows: &[Vec<String>],
+    sanitize: bool,
 ) -> io::Result<()> {
-    w.write_record(headers).map_err(csv_err)?;
-    for row in rows {
-        w.write_record(row).map_err(csv_err)?;
+    if sanitize {
+        let safe_headers: Vec<String> = headers.iter().map(|h| sanitize_csv_field(h)).collect();
+        w.write_record(&safe_headers).map_err(csv_err)?;
+        for row in rows {
+            let safe_row: Vec<String> = row.iter().map(|cell| sanitize_csv_field(cell)).collect();
+            w.write_record(&safe_row).map_err(csv_err)?;
+        }
+    } else {
+        w.write_record(headers).map_err(csv_err)?;
+        for row in rows {
+            w.write_record(row).map_err(csv_err)?;
+        }
     }
     w.flush()?;
     Ok(())
+}
+
+fn write_rows<W: Write>(
+    w: csv::Writer<W>,
+    headers: &[&str],
+    rows: &[Vec<String>],
+) -> io::Result<()> {
+    write_rows_with_options(w, headers, rows, is_csv_sanitization_enabled())
 }
 
 fn csv_err(e: csv::Error) -> io::Error {
@@ -91,8 +157,13 @@ pub fn csv_to_flat(row: &CsvRow) -> FlatRow {
 
 /// Render CSV to a `String` (same bytes that would be written to a file/stdout).
 pub fn render_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    render_csv_with_options(headers, rows, is_csv_sanitization_enabled())
+}
+
+pub fn render_csv_with_options(headers: &[&str], rows: &[Vec<String>], sanitize: bool) -> String {
     let mut buf = Vec::new();
-    write_rows(new_writer(&mut buf), headers, rows).expect("writing to a Vec cannot fail");
+    write_rows_with_options(new_writer(&mut buf), headers, rows, sanitize)
+        .expect("writing to a Vec cannot fail");
     String::from_utf8(buf).expect("csv output is utf-8")
 }
 
@@ -101,10 +172,7 @@ mod tests {
     use super::*;
 
     fn render(rows: Vec<Vec<String>>) -> String {
-        let mut buf = Vec::new();
-        let headers = ["a", "b"];
-        write_rows(new_writer(&mut buf), &headers, &rows).unwrap();
-        String::from_utf8(buf).unwrap()
+        render_csv_with_options(&["a", "b"], &rows, false)
     }
 
     #[test]
@@ -118,5 +186,32 @@ mod tests {
             ]),
             "a,b\r\nplain,x\r\n\"with,comma\",\"with\"\"quote\"\r\n,\"multi\nline\"\r\nTrue,\r\n"
         );
+    }
+
+    #[test]
+    fn sanitizes_csv_formulas_while_preserving_negative_numbers() {
+        assert_eq!(
+            sanitize_csv_field("=CMD|' /C calc'!A0"),
+            "'=CMD|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_csv_field("+SUM(A1:A2)"), "'+SUM(A1:A2)");
+        assert_eq!(
+            sanitize_csv_field("@HYPERLINK(\"http://x\")"),
+            "'@HYPERLINK(\"http://x\")"
+        );
+        assert_eq!(sanitize_csv_field("\t=1+1"), "'\t=1+1");
+        assert_eq!(sanitize_csv_field(" =1+1"), "' =1+1");
+        assert_eq!(sanitize_csv_field("-cmd|calc"), "'-cmd|calc");
+        assert_eq!(sanitize_csv_field("-1+2"), "'-1+2");
+        assert_eq!(sanitize_csv_field("-74.006"), "-74.006");
+        assert_eq!(sanitize_csv_field("-62"), "-62");
+        assert_eq!(sanitize_csv_field("Living Room"), "Living Room");
+
+        let rendered = render_csv_with_options(
+            &["name", "=bad_header", "lon"],
+            &[vec!["=1+1".into(), "ok".into(), "-74.0".into()]],
+            true,
+        );
+        assert_eq!(rendered, "name,'=bad_header,lon\r\n'=1+1,ok,-74.0\r\n");
     }
 }

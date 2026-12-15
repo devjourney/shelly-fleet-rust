@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use md5::{Digest as _, Md5};
 use rand::RngCore;
@@ -11,9 +10,11 @@ use serde_json::Value;
 use sha2::Sha256;
 
 use crate::constants::{
-    RPC_SHELLY_LIST_METHODS_PATH, RPC_SHELLY_LIST_TIMEZONES_PATH, SHELLY_AUTH_USER,
+    MAX_ERROR_RESPONSE_BYTES, MAX_RPC_RESPONSE_BYTES, RPC_SHELLY_LIST_METHODS_PATH,
+    RPC_SHELLY_LIST_TIMEZONES_PATH, SHELLY_AUTH_USER,
 };
-use crate::output::vlog;
+use crate::output::{sanitize_terminal_text, vlog};
+use crate::targets::validate_connect_host;
 
 #[derive(Debug, Clone, Default)]
 pub struct RpcCallResult {
@@ -25,13 +26,89 @@ pub struct RpcCallResult {
     pub transport_error: bool,
 }
 
+#[derive(Debug)]
+pub enum BoundedBodyError {
+    Transport(reqwest::Error),
+    TooLarge(usize),
+}
+
+pub async fn read_bounded_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedBodyError> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(BoundedBodyError::TooLarge(max_bytes));
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(BoundedBodyError::Transport)?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(BoundedBodyError::TooLarge(max_bytes));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_truncated_error_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, reqwest::Error> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Sha256,
+    Md5,
+}
+
+impl DigestAlgorithm {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "SHA-256",
+            Self::Md5 => "MD5",
+        }
+    }
+
+    fn hash(self, value: &str) -> String {
+        match self {
+            Self::Sha256 => format!("{:x}", Sha256::digest(value.as_bytes())),
+            Self::Md5 => format!("{:x}", Md5::digest(value.as_bytes())),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DigestChallenge {
     realm: String,
     nonce: String,
     opaque: Option<String>,
-    algorithm: String,
-    qop: Option<String>,
+    algorithm: DigestAlgorithm,
 }
 
 #[derive(Debug, Clone)]
@@ -47,19 +124,35 @@ pub struct DigestAuthManager {
 }
 
 impl DigestAuthManager {
-    fn get(&self, device: &str) -> Option<DigestState> {
-        self.states.lock().ok()?.get(device).cloned()
+    fn canonical_key(device: &str) -> String {
+        validate_connect_host(device)
+            .map(|endpoint| endpoint.cache_key())
+            .unwrap_or_else(|_| device.trim().to_string())
+    }
+
+    fn next_challenge(&self, device: &str) -> Option<(DigestChallenge, u32)> {
+        let key = Self::canonical_key(device);
+        let mut states = self.states.lock().ok()?;
+        let state = states.get_mut(&key)?;
+        if state.nonce_count == u32::MAX {
+            states.remove(&key);
+            return None;
+        }
+        state.nonce_count += 1;
+        Some((state.challenge.clone(), state.nonce_count))
     }
 
     fn put(&self, device: &str, state: DigestState) {
+        let key = Self::canonical_key(device);
         if let Ok(mut states) = self.states.lock() {
-            states.insert(device.to_string(), state);
+            states.insert(key, state);
         }
     }
 
     pub fn reset(&self, device: &str) {
+        let key = Self::canonical_key(device);
         if let Ok(mut states) = self.states.lock() {
-            states.remove(device);
+            states.remove(&key);
         }
     }
 }
@@ -69,6 +162,7 @@ pub struct RpcClient {
     pub client: reqwest::Client,
     pub password: Option<String>,
     pub verbose: bool,
+    pub allow_legacy_md5: bool,
     pub auth_manager: Option<DigestAuthManager>,
 }
 
@@ -79,8 +173,14 @@ impl RpcClient {
             client,
             password,
             verbose,
+            allow_legacy_md5: false,
             auth_manager,
         }
+    }
+
+    pub fn with_legacy_md5(mut self, allow_legacy_md5: bool) -> Self {
+        self.allow_legacy_md5 = allow_legacy_md5;
+        self
     }
 
     pub fn reset_auth(&self, device: &str) {
@@ -147,30 +247,42 @@ impl RpcClient {
         use_nonce_opt: bool,
         log_request: bool,
     ) -> RpcCallResult {
-        let url = format!("http://{host}{path}");
-        let device_id = host;
         let do_log = self.verbose && log_request;
+        let endpoint = match validate_connect_host(host) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                vlog(do_log, &format!("{method} {host}{path} -> {error}"));
+                return RpcCallResult {
+                    error,
+                    ..Default::default()
+                };
+            }
+        };
+        let url = match endpoint.url_for_path(path) {
+            Ok(url) => url,
+            Err(error) => {
+                vlog(do_log, &format!("{method} {host}{path} -> {error}"));
+                return RpcCallResult {
+                    error,
+                    ..Default::default()
+                };
+            }
+        };
+        let device_key = endpoint.cache_key();
+        let device_id = device_key.as_str();
         let mut auth_required = false;
 
-        let cached = if use_nonce_opt && self.password.is_some() {
-            self.auth_manager.as_ref().and_then(|m| m.get(device_id))
+        let cached_state = if use_nonce_opt {
+            self.password.as_deref().and_then(|password| {
+                self.auth_manager
+                    .as_ref()?
+                    .next_challenge(device_id)
+                    .map(|(challenge, nc)| digest_header(&method, path, &challenge, password, nc))
+            })
         } else {
             None
         };
-        let cached_state = cached.map(|mut state| {
-            state.nonce_count = state.nonce_count.saturating_add(1);
-            let header = digest_header(
-                &method,
-                path,
-                &state.challenge,
-                self.password.as_deref().unwrap_or(""),
-                state.nonce_count,
-            );
-            if let Some(manager) = &self.auth_manager {
-                manager.put(device_id, state);
-            }
-            header
-        });
+        let used_cached_auth = cached_state.is_some();
 
         let mut response = match self.send(&method, &url, body, cached_state).await {
             Ok(response) => response,
@@ -191,18 +303,31 @@ impl RpcClient {
                     ..Default::default()
                 };
             };
-            let Some(challenge) = response
+            let challenge = match response
                 .headers()
                 .get(reqwest::header::WWW_AUTHENTICATE)
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_digest_challenge)
-            else {
-                return RpcCallResult {
-                    error: "HTTP 401".into(),
-                    auth_required,
-                    status_code: Some(401),
-                    ..Default::default()
-                };
+            {
+                Some(raw) => match parse_digest_challenge(raw, self.allow_legacy_md5) {
+                    Ok(challenge) => challenge,
+                    Err(error) => {
+                        vlog(do_log, &format!("{method} {url} -> {error}"));
+                        return RpcCallResult {
+                            error,
+                            auth_required,
+                            status_code: Some(401),
+                            ..Default::default()
+                        };
+                    }
+                },
+                None => {
+                    return RpcCallResult {
+                        error: "HTTP 401".into(),
+                        auth_required,
+                        status_code: Some(401),
+                        ..Default::default()
+                    };
+                }
             };
             let state = DigestState {
                 challenge,
@@ -216,24 +341,21 @@ impl RpcClient {
                 Ok(response) => response,
                 Err(error) => return self.transport_failure(&method, &url, error, true, do_log),
             };
-        } else if use_nonce_opt && self.password.is_some() {
+        } else if used_cached_auth {
             // A successful preemptive request proves that authentication was used.
-            auth_required = self
-                .auth_manager
-                .as_ref()
-                .and_then(|m| m.get(device_id))
-                .is_some();
+            auth_required = true;
         }
 
         let status = response.status();
         let headers = response.headers().clone();
-        let response_text = match response.text().await {
-            Ok(text) => text,
-            Err(error) => {
-                return self.transport_failure(&method, &url, error, auth_required, do_log)
-            }
-        };
         if status != StatusCode::OK {
+            let response_text =
+                match read_truncated_error_text(response, MAX_ERROR_RESPONSE_BYTES).await {
+                    Ok(text) => text,
+                    Err(error) => {
+                        return self.transport_failure(&method, &url, error, auth_required, do_log)
+                    }
+                };
             let error = if self.verbose {
                 let challenge = headers
                     .get(reqwest::header::WWW_AUTHENTICATE)
@@ -257,6 +379,24 @@ impl RpcClient {
                 ..Default::default()
             };
         }
+
+        let response_bytes = match read_bounded_bytes(response, MAX_RPC_RESPONSE_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(BoundedBodyError::Transport(error)) => {
+                return self.transport_failure(&method, &url, error, auth_required, do_log)
+            }
+            Err(BoundedBodyError::TooLarge(limit)) => {
+                let error = format!("response body exceeds maximum allowed size ({limit} bytes)");
+                vlog(do_log, &format!("{method} {url} -> {error}"));
+                return RpcCallResult {
+                    error,
+                    auth_required,
+                    status_code: Some(200),
+                    ..Default::default()
+                };
+            }
+        };
+        let response_text = String::from_utf8_lossy(&response_bytes);
 
         let payload = match serde_json::from_str(&response_text) {
             Ok(payload) => payload,
@@ -313,14 +453,35 @@ fn short_text(value: &str) -> String {
     }
 }
 
-fn parse_digest_challenge(header: &str) -> Option<DigestChallenge> {
+fn escape_digest_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_digest_challenge(header: &str, allow_legacy_md5: bool) -> Result<DigestChallenge, String> {
     let header = header.trim();
-    let rest = header
+    let Some(rest) = header
         .strip_prefix("Digest ")
-        .or_else(|| header.strip_prefix("digest "))?;
+        .or_else(|| header.strip_prefix("digest "))
+    else {
+        return Err("HTTP 401".into());
+    };
+    let Some(parts) = split_challenge(rest) else {
+        return Err("HTTP 401".into());
+    };
     let mut fields = HashMap::new();
-    for part in split_challenge(rest) {
-        let (key, value) = part.split_once('=')?;
+    for part in parts {
+        let Some((key, value)) = part.split_once('=') else {
+            return Err("HTTP 401".into());
+        };
         let value = value.trim();
         let value = if value.starts_with('"') && value.ends_with('"') && value.len() >= 2 {
             value[1..value.len() - 1]
@@ -329,25 +490,49 @@ fn parse_digest_challenge(header: &str) -> Option<DigestChallenge> {
         } else {
             value.to_string()
         };
+        if value.chars().any(char::is_control) {
+            return Err("HTTP 401 (invalid control characters in digest challenge)".into());
+        }
         fields.insert(key.trim().to_ascii_lowercase(), value);
     }
-    let qop = fields.get("qop").and_then(|value| {
+    let has_qop_auth = fields.get("qop").is_some_and(|value| {
         value
             .split(',')
             .map(str::trim)
-            .find(|item| item.eq_ignore_ascii_case("auth"))
-            .map(str::to_string)
+            .any(|item| item.eq_ignore_ascii_case("auth"))
     });
-    Some(DigestChallenge {
+    if !has_qop_auth {
+        return Err("HTTP 401 (digest challenge missing required qop=auth)".into());
+    }
+    let Some(nonce) = fields.remove("nonce").filter(|n| !n.is_empty()) else {
+        return Err("HTTP 401".into());
+    };
+    let raw_algorithm = fields.remove("algorithm").unwrap_or_else(|| "MD5".into());
+    let algorithm = if raw_algorithm.eq_ignore_ascii_case("SHA-256") {
+        DigestAlgorithm::Sha256
+    } else if raw_algorithm.eq_ignore_ascii_case("MD5") {
+        if !allow_legacy_md5 {
+            return Err(
+                "HTTP 401 (weak MD5 digest challenge rejected; pass --allow-legacy-md5-digest to permit)"
+                    .into(),
+            );
+        }
+        DigestAlgorithm::Md5
+    } else {
+        return Err(format!(
+            "HTTP 401 (unsupported digest algorithm {})",
+            crate::json_utils::py_repr(&raw_algorithm)
+        ));
+    };
+    Ok(DigestChallenge {
         realm: fields.remove("realm").unwrap_or_default(),
-        nonce: fields.remove("nonce")?,
+        nonce,
         opaque: fields.remove("opaque"),
-        algorithm: fields.remove("algorithm").unwrap_or_else(|| "MD5".into()),
-        qop,
+        algorithm,
     })
 }
 
-fn split_challenge(value: &str) -> Vec<String> {
+fn split_challenge(value: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
@@ -369,22 +554,13 @@ fn split_challenge(value: &str) -> Vec<String> {
             current.push(ch);
         }
     }
+    if quoted || escaped {
+        return None;
+    }
     if !current.trim().is_empty() {
         parts.push(current.trim().to_string());
     }
-    parts
-}
-
-fn hash(algorithm: &str, value: &str) -> Option<String> {
-    if algorithm.eq_ignore_ascii_case("MD5") || algorithm.eq_ignore_ascii_case("MD5-sess") {
-        Some(format!("{:x}", Md5::digest(value.as_bytes())))
-    } else if algorithm.eq_ignore_ascii_case("SHA-256")
-        || algorithm.eq_ignore_ascii_case("SHA-256-sess")
-    {
-        Some(format!("{:x}", Sha256::digest(value.as_bytes())))
-    } else {
-        None
-    }
+    Some(parts)
 }
 
 fn digest_header(
@@ -399,35 +575,27 @@ fn digest_header(
         rand::thread_rng().fill_bytes(&mut bytes);
         bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
     };
-    let ha1 = hash(
-        &challenge.algorithm,
-        &format!("{SHELLY_AUTH_USER}:{}:{password}", challenge.realm),
-    )
-    .unwrap_or_default();
-    let ha2 = hash(&challenge.algorithm, &format!("{method}:{uri}")).unwrap_or_default();
-    let response = if challenge.qop.is_some() {
-        hash(
-            &challenge.algorithm,
-            &format!("{ha1}:{}:{nc:08x}:{cnonce}:auth:{ha2}", challenge.nonce),
-        )
-        .unwrap_or_default()
-    } else {
-        hash(
-            &challenge.algorithm,
-            &format!("{ha1}:{}:{ha2}", challenge.nonce),
-        )
-        .unwrap_or_default()
-    };
+    let ha1 = challenge.algorithm.hash(&format!(
+        "{SHELLY_AUTH_USER}:{}:{password}",
+        challenge.realm
+    ));
+    let ha2 = challenge.algorithm.hash(&format!("{method}:{uri}"));
+    let response = challenge.algorithm.hash(&format!(
+        "{ha1}:{}:{nc:08x}:{cnonce}:auth:{ha2}",
+        challenge.nonce
+    ));
     let mut value = format!(
-        "Digest username=\"{SHELLY_AUTH_USER}\", realm=\"{}\", nonce=\"{}\", uri=\"{uri}\", response=\"{response}\", algorithm={}",
-        challenge.realm, challenge.nonce, challenge.algorithm
+        "Digest username=\"{}\", realm=\"{}\", nonce=\"{}\", uri=\"{}\", response=\"{response}\", algorithm={}",
+        escape_digest_quoted(SHELLY_AUTH_USER),
+        escape_digest_quoted(&challenge.realm),
+        escape_digest_quoted(&challenge.nonce),
+        escape_digest_quoted(uri),
+        challenge.algorithm.as_str(),
     );
     if let Some(opaque) = &challenge.opaque {
-        value.push_str(&format!(", opaque=\"{opaque}\""));
+        value.push_str(&format!(", opaque=\"{}\"", escape_digest_quoted(opaque)));
     }
-    if challenge.qop.is_some() {
-        value.push_str(&format!(", qop=auth, nc={nc:08x}, cnonce=\"{cnonce}\""));
-    }
+    value.push_str(&format!(", qop=auth, nc={nc:08x}, cnonce=\"{cnonce}\""));
     value
 }
 
@@ -474,13 +642,13 @@ pub fn extract_rpc_error_detail(result: &RpcCallResult) -> String {
     else {
         return base.to_string();
     };
+    let clean_message = sanitize_terminal_text(message.trim());
     match body.get("code") {
         Some(code) if !code.is_null() => format!(
-            "{base} (code={}: {})",
+            "{base} (code={}: {clean_message})",
             crate::json_utils::py_value(Some(code)),
-            message.trim()
         ),
-        _ => format!("{base} ({})", message.trim()),
+        _ => format!("{base} ({clean_message})"),
     }
 }
 
@@ -616,14 +784,16 @@ pub async fn fetch_supported_timezones(
 }
 
 pub async fn sleep_seconds(value: f64) {
-    if value > 0.0 {
-        tokio::time::sleep(Duration::from_secs_f64(value)).await;
+    let duration = crate::cli::seconds(value);
+    if !duration.is_zero() {
+        tokio::time::sleep(duration).await;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn firmware_detection_matches_embedded_versions() {
@@ -634,13 +804,226 @@ mod tests {
     }
 
     #[test]
-    fn parses_sha256_digest_challenge() {
-        let challenge = parse_digest_challenge("Digest realm=\"abc\", qop=\"auth,auth-int\", nonce=\"n\", opaque=\"o\", algorithm=SHA-256").unwrap();
+    fn parses_sha256_digest_and_enforces_qop_and_md5_policy() {
+        let challenge = parse_digest_challenge(
+            "Digest realm=\"abc\", qop=\"auth,auth-int\", nonce=\"n\", opaque=\"o\", algorithm=SHA-256",
+            false,
+        )
+        .unwrap();
         assert_eq!(challenge.realm, "abc");
-        assert_eq!(challenge.qop.as_deref(), Some("auth"));
+        assert_eq!(challenge.algorithm, DigestAlgorithm::Sha256);
         let header = digest_header(&Method::GET, "/shelly", &challenge, "pw", 1);
         assert!(header.contains("username=\"admin\""));
+        assert!(header.contains("algorithm=SHA-256"));
         assert!(header.contains("qop=auth"));
         assert!(header.contains("nc=00000001"));
+
+        // MD5 rejected by default, accepted only with explicit opt-in
+        assert!(parse_digest_challenge(
+            "Digest realm=\"r\", qop=\"auth\", nonce=\"n\", algorithm=MD5",
+            false
+        )
+        .unwrap_err()
+        .contains("weak MD5"));
+        assert!(
+            parse_digest_challenge("Digest realm=\"r\", qop=\"auth\", nonce=\"n\"", false)
+                .unwrap_err()
+                .contains("weak MD5")
+        );
+        let md5_ok = parse_digest_challenge(
+            "Digest realm=\"r\", qop=\"auth\", nonce=\"n\", algorithm=MD5",
+            true,
+        )
+        .unwrap();
+        assert_eq!(md5_ok.algorithm, DigestAlgorithm::Md5);
+
+        // Missing qop=auth (legacy RFC 2069 without cnonce) is rejected
+        assert!(
+            parse_digest_challenge("Digest realm=\"r\", nonce=\"n\", algorithm=SHA-256", true)
+                .unwrap_err()
+                .contains("qop=auth")
+        );
+
+        // Unimplemented *-sess and unknown algorithms are rejected
+        for alg in ["SHA-256-sess", "MD5-sess", "SHA-512"] {
+            assert!(parse_digest_challenge(
+                &format!("Digest realm=\"r\", qop=\"auth\", nonce=\"n\", algorithm={alg}"),
+                true
+            )
+            .unwrap_err()
+            .contains("unsupported digest algorithm"));
+        }
+
+        // Control characters in challenge parameters are rejected
+        assert!(parse_digest_challenge(
+            "Digest realm=\"r\x07\", qop=\"auth\", nonce=\"n\", algorithm=SHA-256",
+            false
+        )
+        .is_err());
+
+        // Quotes and backslashes in challenge fields are escaped in Authorization
+        let tricky = parse_digest_challenge(
+            r#"Digest realm="a\"b\\c", qop="auth", nonce="n\"1", opaque="op\"q", algorithm=SHA-256"#,
+            false,
+        )
+        .unwrap();
+        assert_eq!(tricky.realm, r#"a"b\c"#);
+        let serialized = digest_header(&Method::GET, "/shelly", &tricky, "pw", 1);
+        assert!(serialized.contains(r#"realm="a\"b\\c""#));
+        assert!(serialized.contains(r#"nonce="n\"1""#));
+        assert!(serialized.contains(r#"opaque="op\"q""#));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_http_response_body() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let oversized = MAX_RPC_RESPONSE_BYTES + 1024;
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {oversized}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(headers.as_bytes());
+                let _ = stream.write_all(&[b' '; 4096]);
+            }
+        });
+
+        let raw_client = crate::cli::build_client(2.0, Some(2.0), Some(2.0)).unwrap();
+        let rpc = RpcClient::new(raw_client, None, false);
+        let res = rpc
+            .get(&format!("127.0.0.1:{port}"), "/shelly", false)
+            .await;
+        assert!(
+            res.error.contains("exceeds maximum allowed size"),
+            "unexpected error: {}",
+            res.error
+        );
+    }
+
+    #[tokio::test]
+    async fn https_target_initiates_tls_handshake_instead_of_plaintext_http() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            buf[..n].to_vec()
+        });
+
+        let raw_client = crate::cli::build_client(1.0, Some(1.0), Some(1.0)).unwrap();
+        let rpc = RpcClient::new(raw_client, Some("secret".into()), false);
+        let result = rpc
+            .get(&format!("https://127.0.0.1:{port}"), "/shelly", false)
+            .await;
+        assert!(result.transport_error);
+
+        let initial_bytes = handle.join().unwrap();
+        assert!(
+            initial_bytes.len() >= 3,
+            "expected TLS ClientHello bytes on socket"
+        );
+        // TLS Handshake record ContentType = 0x16 (22), legacy version 0x03 0x01/0x03.
+        assert_eq!(
+            initial_bytes[0], 0x16,
+            "expected TLS record, not cleartext HTTP"
+        );
+        assert_eq!(initial_bytes[1], 0x03);
+        assert!(!String::from_utf8_lossy(&initial_bytes).contains("GET "));
+    }
+
+    #[tokio::test]
+    async fn rpc_client_rejects_injected_hosts_before_network_io() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connected = Arc::new(AtomicBool::new(false));
+
+        let raw_client = crate::cli::build_client(1.0, Some(1.0), Some(1.0)).unwrap();
+        let rpc = RpcClient::new(raw_client, Some("secret".into()), false);
+
+        for injected in [
+            format!("127.0.0.1:{port}/admin/delete?x="),
+            format!("admin:pw@127.0.0.1:{port}"),
+            format!("http://127.0.0.1:{port}/evil"),
+        ] {
+            let res = rpc.get(&injected, "/rpc/Shelly.GetStatus", false).await;
+            assert!(!res.error.is_empty());
+            assert!(!res.transport_error);
+            if listener.accept().is_ok() {
+                connected.store(true, Ordering::SeqCst);
+            }
+        }
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "injected host must never open a network connection"
+        );
+    }
+
+    #[test]
+    fn digest_auth_manager_increments_nonce_count_atomically_and_resets_at_max() {
+        let manager = DigestAuthManager::default();
+        let challenge = DigestChallenge {
+            realm: "shelly".into(),
+            nonce: "nonce-1".into(),
+            opaque: None,
+            algorithm: DigestAlgorithm::Sha256,
+        };
+        manager.put(
+            "192.168.1.50",
+            DigestState {
+                challenge: challenge.clone(),
+                nonce_count: 1,
+            },
+        );
+
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let m = manager.clone();
+                std::thread::spawn(move || {
+                    let mut counts = Vec::new();
+                    for _ in 0..50 {
+                        if let Some((_, nc)) = m.next_challenge("192.168.1.50") {
+                            counts.push(nc);
+                        }
+                    }
+                    counts
+                })
+            })
+            .collect();
+
+        let mut all_nc: Vec<u32> = handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect();
+        all_nc.sort_unstable();
+        let expected: Vec<u32> = (2..=(1 + 16 * 50)).collect();
+        assert_eq!(all_nc, expected);
+
+        // Overflow guard: u32::MAX resets state instead of saturating/reusing nonce_count
+        manager.put(
+            "192.168.1.50",
+            DigestState {
+                challenge,
+                nonce_count: u32::MAX,
+            },
+        );
+        assert!(manager.next_challenge("192.168.1.50").is_none());
+        assert!(manager.next_challenge("192.168.1.50").is_none());
     }
 }

@@ -69,4 +69,8 @@ Two optional positionals, `[subnet] [output_csv]`, plus options:
   Rust binary (verified 2026-12-13). Live port-80 scans were outside this sandbox.
 - Known cosmetic deviations: usage-error prefix (`scan-subnet:` vs
   `scan-subnet.py:`), clap-style help layout. No functional or output-data
-  deviations.
+  deviations under normal usage.
+- Security hardening additions: finite/bounded timeout validation, lazy host
+  enumeration with `--max-hosts` (default `65536`, `0` to disable), total
+  request timeout plus 64 KiB `/shelly` response cap, and opt-in
+  `--sanitize-csv` (`SHELLY_SANITIZE_CSV=1`).

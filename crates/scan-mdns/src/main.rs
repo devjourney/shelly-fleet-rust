@@ -5,17 +5,18 @@ use std::time::Instant;
 
 use clap::Parser;
 use mdns_sd::{ServiceDaemon, ServiceEvent};
-use shelly_common::cli::{seconds, TimeoutArgs};
+use shelly_common::cli::{parse_positive_duration_secs, seconds, TimeoutArgs};
 use shelly_common::concurrency::gather_limited;
 use shelly_common::constants::{
     DEFAULT_MDNS_BROWSE_TIME, DEFAULT_MDNS_RESOLVE_TIMEOUT, DEFAULT_SCAN_CONCURRENCY,
-    DEVICE_HEADERS, SHELLY_DISCOVERY_PATH, SHELLY_MDNS_SERVICE_TYPE,
+    DEVICE_HEADERS, MAX_DISCOVERY_RESPONSE_BYTES, SHELLY_DISCOVERY_PATH, SHELLY_MDNS_SERVICE_TYPE,
 };
-use shelly_common::csvio::{write_csv_rows, write_stdout_csv};
+use shelly_common::csvio::{enable_csv_sanitization, write_csv_rows, write_stdout_csv};
 use shelly_common::discovery::{parse_shelly_discovery_payload, DiscoveredDeviceRow};
 use shelly_common::output::{
     format_device_label, print_device_errors, print_error, print_status, vlog,
 };
+use shelly_common::rpc::{read_bounded_bytes, BoundedBodyError};
 
 #[derive(Parser)]
 #[command(
@@ -27,24 +28,16 @@ struct Cli {
     /// Output CSV file (writes to stdout if omitted)
     output_csv: Option<String>,
     /// Seconds to browse for mDNS service announcements
-    #[arg(long, default_value_t = DEFAULT_MDNS_BROWSE_TIME, value_parser = positive_float)]
+    #[arg(long, default_value_t = DEFAULT_MDNS_BROWSE_TIME, value_parser = parse_positive_duration_secs)]
     browse_time: f64,
     #[command(flatten)]
     timeouts: TimeoutArgs,
+    /// Prefix formula-triggering CSV cells (=, +, @, tab/CR/LF, non-numeric -) with '\''
+    #[arg(long)]
+    sanitize_csv: bool,
     /// Print detailed mDNS and HTTP diagnostics to stderr
     #[arg(short, long)]
     verbose: bool,
-}
-
-fn positive_float(value: &str) -> Result<f64, String> {
-    let parsed = value
-        .parse::<f64>()
-        .map_err(|_| format!("invalid number: {value:?}"))?;
-    if parsed <= 0.0 {
-        Err(format!("must be > 0 (got {value})"))
-    } else {
-        Ok(parsed)
-    }
 }
 
 #[derive(Debug, Default)]
@@ -66,6 +59,10 @@ impl MdnsHost {
                 String::as_str,
             )
     }
+}
+
+fn is_valid_mdns_unicast_ipv4(addr: &Ipv4Addr) -> bool {
+    !(addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() || addr.is_broadcast())
 }
 
 fn instance_label(fullname: &str) -> String {
@@ -128,11 +125,34 @@ async fn browse_shelly_services(
                 found
                     .entry(fullname.clone())
                     .or_insert_with(|| label.clone());
+                let mut rejected_addresses = Vec::new();
                 let mut addresses = info
                     .get_addresses_v4()
                     .into_iter()
                     .copied()
+                    .filter(|addr| {
+                        if is_valid_mdns_unicast_ipv4(addr) {
+                            true
+                        } else {
+                            rejected_addresses.push(*addr);
+                            false
+                        }
+                    })
                     .collect::<Vec<Ipv4Addr>>();
+                rejected_addresses.sort();
+                if !rejected_addresses.is_empty() {
+                    vlog(
+                        verbose,
+                        &format!(
+                            "mDNS instance {label:?} ignored non-unicast IPv4 address(es): {}",
+                            rejected_addresses
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
                 addresses.sort();
                 if addresses.is_empty() {
                     vlog(
@@ -151,11 +171,12 @@ async fn browse_shelly_services(
                     .iter()
                     .map(|property| (property.key().to_string(), property.val_str().to_string()))
                     .collect::<BTreeMap<_, _>>();
+                let port = (info.get_port() > 0).then_some(info.get_port());
                 for address in &addresses {
                     let ip = address.to_string();
                     let host = hosts.entry(ip.clone()).or_insert_with(|| MdnsHost {
                         ip,
-                        port: Some(info.get_port()),
+                        port,
                         ..Default::default()
                     });
                     if !host.instances.contains(&label) {
@@ -218,8 +239,8 @@ async fn probe(
     host: &MdnsHost,
     verbose: bool,
 ) -> (Option<DiscoveredDeviceRow>, String) {
-    let connect_host = if host.port.is_some_and(|port| port != 80) {
-        format!("{}:{}", host.ip, host.port.unwrap())
+    let connect_host = if let Some(port) = host.port.filter(|&port| port != 80) {
+        format!("{}:{}", host.ip, port)
     } else {
         host.ip.clone()
     };
@@ -237,7 +258,21 @@ async fn probe(
             ),
         );
     }
-    let payload = match response.json::<serde_json::Value>().await {
+    let bytes = match read_bounded_bytes(response, MAX_DISCOVERY_RESPONSE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(BoundedBodyError::Transport(error)) => {
+            return (None, format!("{SHELLY_DISCOVERY_PATH}: {error}"))
+        }
+        Err(BoundedBodyError::TooLarge(limit)) => {
+            return (
+                None,
+                format!(
+                    "{SHELLY_DISCOVERY_PATH}: response body exceeds maximum allowed size ({limit} bytes)"
+                ),
+            )
+        }
+    };
+    let payload = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(payload) => payload,
         Err(_) => {
             return (
@@ -266,6 +301,9 @@ async fn probe(
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.sanitize_csv {
+        enable_csv_sanitization();
+    }
     let start = Instant::now();
     let (hosts, unresolved) = match browse_shelly_services(cli.browse_time, cli.verbose).await {
         Ok(result) => result,
@@ -338,4 +376,22 @@ async fn main() -> ExitCode {
     print_status(&format!("Discovered {} Shelly device(s) via mDNS in {:.1}s ({auth_disabled} with auth disabled, {} error(s)){dest}", rows.len(), start.elapsed().as_secs_f64(), errors.len()));
     print_device_errors(&errors);
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_loopback_unspecified_multicast_and_broadcast_mdns_ipv4() {
+        assert!(!is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(!is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(127, 1, 2, 3)));
+        assert!(!is_valid_mdns_unicast_ipv4(&Ipv4Addr::UNSPECIFIED));
+        assert!(!is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(224, 0, 0, 251)));
+        assert!(!is_valid_mdns_unicast_ipv4(&Ipv4Addr::BROADCAST));
+
+        assert!(is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(192, 168, 1, 50)));
+        assert!(is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(is_valid_mdns_unicast_ipv4(&Ipv4Addr::new(172, 16, 0, 1)));
+    }
 }

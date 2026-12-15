@@ -46,3 +46,13 @@ See [README.md](../README.md#development-and-parity-testing). The scripts under 
 - Low-level transport exception text comes from `reqwest` rather than `httpx`. HTTP status handling, authentication failures, JSON errors, per-device error placement, and fatal exit behavior are preserved.
 - mDNS packet timing and service event ordering depend on the operating system and network, as they do with Python's `zeroconf`; output devices are still sorted and de-duplicated by IP.
 - The Rust archive utilities validate and upload encrypted backups without decrypting them locally, matching the Python workflow: the inferred key is supplied to the device for restoration.
+
+## Security hardening extensions
+
+Beyond the baseline Python parity contract, the Rust workspace enforces several defensive defaults and opt-in hardening flags:
+
+- **HTTPS transport preservation:** `https://` targets connect over TLS (`--tls-ca` / `--insecure`) instead of silently downgrading to cleartext `http://`.
+- **Target & CSV host validation:** Single-device targets and CSV `ip` cells accept authority-only endpoints and reject URL paths, query strings, fragments, userinfo, and invalid characters before issuing requests.
+- **Digest authentication hardening:** Requires `SHA-256` with `qop=auth` by default (`--allow-legacy-md5-digest` restores `MD5` with `qop=auth` opt-in; legacy `qop`-less RFC 2069 and unimplemented `*-sess` variants are rejected), escapes quoted header parameters, and increments `nonce_count` atomically under lock.
+- **Resource & archive bounds:** Finite/bounded CLI duration validation, lazy `scan-subnet` host iteration with `--max-hosts` (default `65536`), bounded HTTP response bodies (64 KiB discovery, 2 MiB RPC, 16 KiB errors), non-unicast mDNS IPv4 filtering in `scan-mdns`, and size/entry/decompression caps on downloaded and local backup ZIP archives.
+- **Output & verification hardening:** Terminal control-character/bidi escaping on diagnostic output, opt-in CSV formula sanitization (`--sanitize-csv` / `SHELLY_SANITIZE_CSV=1`), post-update `/shelly` firmware version change verification in `check-for-update`, and optional `ble-report --flag-observer` enforcement.

@@ -1,6 +1,8 @@
 use clap::{error::ErrorKind, CommandFactory, Parser};
 use serde_json::Value;
-use shelly_common::cli::FleetArgs;
+use shelly_common::cli::{
+    parse_non_negative_duration_secs, parse_positive_duration_secs, FleetArgs,
+};
 use shelly_common::concurrency::gather_limited;
 use shelly_common::configuration::{disable_component, DisableKind, RebootOptions};
 use shelly_common::constants::{DEFAULT_BACKUP_RPC_TIMEOUT, DEFAULT_RPC_CONCURRENCY};
@@ -8,7 +10,6 @@ use shelly_common::csvio::write_flat_stdout;
 use shelly_common::output::{
     flat_device_errors, format_device_label, print_device_errors, print_error, print_status, vlog,
 };
-use shelly_common::rpc::RpcClient;
 use shelly_common::targets::load_target_devices;
 use std::process::ExitCode;
 
@@ -36,20 +37,20 @@ struct Cli {
     common: FleetArgs,
     #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_REBOOT_DELAY_MS)]
     reboot_delay_ms: u64,
-    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_INITIAL_WAIT)]
+    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_INITIAL_WAIT, value_parser = parse_non_negative_duration_secs)]
     reboot_initial_wait: f64,
-    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_POLL_INTERVAL)]
+    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_POLL_INTERVAL, value_parser = parse_positive_duration_secs)]
     reboot_poll_interval: f64,
-    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_WAIT_TIMEOUT)]
+    #[arg(long, default_value_t = shelly_common::constants::DEFAULT_BACKUP_WAIT_TIMEOUT, value_parser = parse_positive_duration_secs)]
     reboot_wait_timeout: f64,
 }
 
 fn validate(cli: &Cli) {
-    let error = if cli.reboot_initial_wait < 0.0 {
+    let error = if !cli.reboot_initial_wait.is_finite() || cli.reboot_initial_wait < 0.0 {
         Some("--reboot-initial-wait must be >= 0")
-    } else if cli.reboot_poll_interval <= 0.0 {
+    } else if !cli.reboot_poll_interval.is_finite() || cli.reboot_poll_interval <= 0.0 {
         Some("--reboot-poll-interval must be > 0")
-    } else if cli.reboot_wait_timeout <= 0.0 {
+    } else if !cli.reboot_wait_timeout.is_finite() || cli.reboot_wait_timeout <= 0.0 {
         Some("--reboot-wait-timeout must be > 0")
     } else {
         None
@@ -72,15 +73,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let reboot_client = match cli
-        .common
-        .timeouts
-        .relaxed(DEFAULT_BACKUP_RPC_TIMEOUT)
-        .build_client()
-    {
-        Ok(c) => RpcClient::new(c, cli.common.resolved_password(), cli.common.verbose),
+    let reboot_client = match cli.common.relaxed_rpc_client(DEFAULT_BACKUP_RPC_TIMEOUT) {
+        Ok(c) => c,
         Err(e) => {
-            print_error(&e.to_string());
+            print_error(&e);
             return ExitCode::FAILURE;
         }
     };

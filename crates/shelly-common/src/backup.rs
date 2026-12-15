@@ -16,6 +16,7 @@ use crate::configuration::RebootOptions;
 use crate::constants::*;
 use crate::output::{print_status, vlog};
 use crate::rpc::{extract_rpc_error_detail, has_rpc_method, is_v2_or_newer_firmware, RpcClient};
+use crate::targets::{format_target_url, validate_connect_host};
 
 pub type BackupResult<T> = Result<T, String>;
 
@@ -25,6 +26,20 @@ pub struct DeviceMetadata {
     pub friendly_name: String,
     pub version: String,
     pub gen: Option<Value>,
+}
+
+fn truncate_component(value: &str, trim_chars: &[char], fallback: &str) -> String {
+    let trimmed = value.trim_matches(trim_chars);
+    let capped: String = trimmed
+        .chars()
+        .take(MAX_BACKUP_FILENAME_COMPONENT_CHARS)
+        .collect();
+    let final_trimmed = capped.trim_matches(trim_chars);
+    if final_trimmed.is_empty() {
+        fallback.into()
+    } else {
+        final_trimmed.into()
+    }
 }
 
 fn encode_ip_for_filename(ip: &str) -> String {
@@ -46,12 +61,7 @@ fn encode_ip_for_filename(ip: &str) -> String {
             separator = false;
         }
     }
-    let encoded = encoded.trim_matches('-');
-    if encoded.is_empty() {
-        "unknown-ip".into()
-    } else {
-        encoded.into()
-    }
+    truncate_component(&encoded, &['-', ' '], "unknown-ip")
 }
 
 fn encode_name_for_filename(name: &str) -> String {
@@ -67,12 +77,46 @@ fn encode_name_for_filename(name: &str) -> String {
             }
         })
         .collect();
-    let encoded = encoded.trim_matches(['.', '_']);
-    if encoded.is_empty() {
-        "unnamed".into()
-    } else {
-        encoded.into()
+    truncate_component(&encoded, &['.', '_', ' '], "unnamed")
+}
+
+fn encode_firmware_for_filename(firmware: &str) -> String {
+    let encoded: String = firmware
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch == '.' {
+                '-'
+            } else if ch == ' ' {
+                '_'
+            } else if ch.is_control()
+                || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    truncate_component(&encoded, &['.', '_', '-', ' '], "unknown-firmware")
+}
+
+pub fn ensure_safe_backup_output_path(output_dir: &Path, filename: &str) -> BackupResult<PathBuf> {
+    let mut components = Path::new(filename).components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(format!("Refusing unsafe backup filename: {filename:?}"));
     }
+    let path = output_dir.join(filename);
+    if path.parent() != Some(output_dir) {
+        return Err(format!(
+            "Resolved backup path '{}' escaped output directory '{}'",
+            path.display(),
+            output_dir.display()
+        ));
+    }
+    Ok(path)
 }
 
 pub fn build_backup_filename(ip: &str, name: &str, firmware: &str) -> String {
@@ -85,21 +129,17 @@ pub fn build_backup_filename(ip: &str, name: &str, firmware: &str) -> String {
 }
 
 pub fn build_backup_filename_at(ip: &str, name: &str, firmware: &str, timestamp: &str) -> String {
-    let firmware = firmware.trim().replace('.', "-");
+    let safe_timestamp = encode_firmware_for_filename(timestamp);
     format!(
-        "{timestamp}_{}_{}_{}.zip",
+        "{safe_timestamp}_{}_{}_{}.zip",
         encode_ip_for_filename(ip),
         encode_name_for_filename(name),
-        if firmware.is_empty() {
-            "unknown-firmware".into()
-        } else {
-            firmware
-        }
+        encode_firmware_for_filename(firmware),
     )
 }
 
 pub async fn fetch_device_metadata(client: &RpcClient, host: &str) -> BackupResult<DeviceMetadata> {
-    let url = format!("http://{host}{SHELLY_DISCOVERY_PATH}");
+    let url = format_target_url(host, SHELLY_DISCOVERY_PATH)?;
     let result = client.get(host, SHELLY_DISCOVERY_PATH, false).await;
     if !result.error.is_empty() {
         return Err(format!(
@@ -177,17 +217,17 @@ pub async fn fetch_device_metadata(client: &RpcClient, host: &str) -> BackupResu
 }
 
 pub async fn resolve_device_ip(client: &RpcClient, host: &str, nonce: bool) -> String {
-    let host_only = if let Some(stripped) = host.strip_prefix('[') {
-        stripped.split(']').next().unwrap_or(host)
-    } else if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or(host)
-    } else {
-        host
+    let (host_only, lookup_port) = match validate_connect_host(host) {
+        Ok(endpoint) => {
+            let port = endpoint.port.unwrap_or(endpoint.scheme.default_port());
+            (endpoint.host, port)
+        }
+        Err(_) => (host.to_string(), 80),
     };
     if let Ok(ip) = host_only.parse::<IpAddr>() {
         return ip.to_string();
     }
-    if let Ok(addresses) = tokio::net::lookup_host((host_only, 80)).await {
+    if let Ok(addresses) = tokio::net::lookup_host((host_only.as_str(), lookup_port)).await {
         if let Some(ip) = addresses
             .into_iter()
             .find(|addr| addr.is_ipv4())
@@ -212,7 +252,7 @@ pub async fn resolve_device_ip(client: &RpcClient, host: &str, nonce: bool) -> S
             }
         }
     }
-    if let Ok(addresses) = tokio::net::lookup_host((host_only, 80)).await {
+    if let Ok(addresses) = tokio::net::lookup_host((host_only.as_str(), lookup_port)).await {
         if let Some(ip) = addresses
             .into_iter()
             .next()
@@ -221,7 +261,7 @@ pub async fn resolve_device_ip(client: &RpcClient, host: &str, nonce: bool) -> S
             return ip;
         }
     }
-    host_only.to_string()
+    host_only
 }
 
 pub async fn wait_for_post_reboot_backup(
@@ -364,6 +404,11 @@ pub async fn download_backup_chunks(
         let chunk = BASE64.decode(data).map_err(|e| {
             format!("Invalid base64 data in Sys.DownloadBackup at offset={offset}: {e}")
         })?;
+        if archive.len().saturating_add(chunk.len()) > MAX_BACKUP_ARCHIVE_BYTES as usize {
+            return Err(format!(
+                "Downloaded backup exceeds maximum allowed archive size ({MAX_BACKUP_ARCHIVE_BYTES} bytes)"
+            ));
+        }
         archive.extend_from_slice(&chunk);
         offset += chunk.len();
         vlog(
@@ -390,9 +435,33 @@ pub fn validate_backup_zip(bytes: &[u8]) -> BackupResult<()> {
     if bytes.is_empty() {
         return Err("Downloaded backup archive is empty".into());
     }
-    ZipArchive::new(Cursor::new(bytes))
+    if bytes.len() as u64 > MAX_BACKUP_ARCHIVE_BYTES {
+        return Err(format!(
+            "Downloaded backup archive exceeds maximum allowed size ({MAX_BACKUP_ARCHIVE_BYTES} bytes)"
+        ));
+    }
+    let archive = ZipArchive::new(Cursor::new(bytes))
         .map_err(|_| "Downloaded backup data is not a valid ZIP archive".to_string())?;
+    if archive.len() > MAX_BACKUP_ZIP_ENTRIES {
+        return Err(format!(
+            "Downloaded backup archive contains too many entries ({} > {MAX_BACKUP_ZIP_ENTRIES})",
+            archive.len()
+        ));
+    }
     Ok(())
+}
+
+fn read_limited_bytes<R: Read>(
+    reader: R,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut buf = Vec::new();
+    reader.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        Ok(None)
+    } else {
+        Ok(Some(buf))
+    }
 }
 
 #[derive(Clone)]
@@ -422,6 +491,15 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
             zip_path.display()
         ));
     }
+    let metadata = std::fs::metadata(zip_path)
+        .map_err(|e| format!("Failed to inspect backup ZIP {}: {e}", zip_path.display()))?;
+    if metadata.len() > MAX_BACKUP_ARCHIVE_BYTES {
+        return Err(format!(
+            "Backup ZIP file '{}' exceeds maximum allowed size ({} bytes > {MAX_BACKUP_ARCHIVE_BYTES} bytes)",
+            zip_path.display(),
+            metadata.len()
+        ));
+    }
     let bytes = std::fs::read(zip_path)
         .map_err(|e| format!("Failed to read backup ZIP {}: {e}", zip_path.display()))?;
     if bytes.is_empty() {
@@ -435,13 +513,30 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
             zip_path.display()
         ));
     }
+    if archive.len() > MAX_BACKUP_ZIP_ENTRIES {
+        return Err(format!(
+            "Backup ZIP archive '{}' contains too many entries ({} > {MAX_BACKUP_ZIP_ENTRIES})",
+            zip_path.display(),
+            archive.len()
+        ));
+    }
     let mut manifest = None;
     let mut entries_encrypted = false;
     let mut has_auth = false;
+    let mut declared_uncompressed_total: u64 = 0;
     for index in 0..archive.len() {
         let entry = archive
             .by_index_raw(index)
             .map_err(|e| format!("Corrupted ZIP archive '{}': {e}", zip_path.display()))?;
+        declared_uncompressed_total = declared_uncompressed_total
+            .checked_add(entry.size())
+            .filter(|total| *total <= MAX_BACKUP_UNCOMPRESSED_TOTAL_BYTES)
+            .ok_or_else(|| {
+                format!(
+                    "Backup ZIP archive '{}' exceeds maximum allowed uncompressed size ({MAX_BACKUP_UNCOMPRESSED_TOTAL_BYTES} bytes)",
+                    zip_path.display()
+                )
+            })?;
         if entry.name() == "manifest.json" {
             manifest = Some(());
         }
@@ -459,14 +554,26 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
         ));
     }
     let manifest = {
-        let mut entry = archive.by_name("manifest.json").map_err(|e| {
+        let entry = archive.by_name("manifest.json").map_err(|e| {
             format!(
                 "Failed to read 'manifest.json' from '{}': {e}",
                 zip_path.display()
             )
         })?;
-        let mut text = String::new();
-        entry.read_to_string(&mut text).map_err(|e| {
+        let raw_bytes = read_limited_bytes(entry, MAX_BACKUP_MANIFEST_BYTES)
+            .map_err(|e| {
+                format!(
+                    "Failed to read 'manifest.json' from '{}': {e}",
+                    zip_path.display()
+                )
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "'manifest.json' in '{}' exceeds maximum allowed size ({MAX_BACKUP_MANIFEST_BYTES} bytes)",
+                    zip_path.display()
+                )
+            })?;
+        let text = String::from_utf8(raw_bytes).map_err(|e| {
             format!(
                 "Failed to read 'manifest.json' from '{}': {e}",
                 zip_path.display()
@@ -493,16 +600,33 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
     let mut source_auth_realm = None;
     let mut source_auth_ha1 = None;
     if !encrypted {
+        let mut total_uncompressed: u64 = 0;
         for index in 0..archive.len() {
             let name = archive
                 .by_index_raw(index)
                 .map_err(|e| e.to_string())?
                 .name()
                 .to_string();
+            let remaining_budget =
+                MAX_BACKUP_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
             if name == "passwd256" && has_auth {
-                let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-                let mut text = String::new();
-                if entry.read_to_string(&mut text).is_ok() {
+                let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+                let cap = remaining_budget.min(MAX_BACKUP_KEY_FILE_BYTES);
+                let raw_bytes = read_limited_bytes(entry, cap)
+                    .map_err(|e| {
+                        format!(
+                            "Corrupted entry '{name}' in backup archive '{}': {e}",
+                            zip_path.display()
+                        )
+                    })?
+                    .ok_or_else(|| {
+                        format!(
+                            "Entry '{name}' in backup archive '{}' exceeds maximum allowed uncompressed size",
+                            zip_path.display()
+                        )
+                    })?;
+                total_uncompressed += raw_bytes.len() as u64;
+                if let Ok(text) = String::from_utf8(raw_bytes) {
                     let parts = text.trim().split(':').collect::<Vec<_>>();
                     if parts.len() >= 3 && !parts[1].is_empty() && !parts[2].is_empty() {
                         source_auth_realm = Some(parts[1].to_string());
@@ -510,18 +634,27 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
                     }
                 }
             } else {
-                let mut entry = archive.by_index(index).map_err(|e| {
+                let entry = archive.by_index(index).map_err(|e| {
                     format!(
                         "Corrupted entry '{name}' in backup archive '{}': {e}",
                         zip_path.display()
                     )
                 })?;
-                std::io::copy(&mut entry, &mut std::io::sink()).map_err(|e| {
+                let entry_cap = remaining_budget.min(MAX_BACKUP_ENTRY_UNCOMPRESSED_BYTES);
+                let mut limited = entry.take(entry_cap + 1);
+                let copied = std::io::copy(&mut limited, &mut std::io::sink()).map_err(|e| {
                     format!(
                         "Corrupted entry '{name}' in backup archive '{}': {e}",
                         zip_path.display()
                     )
                 })?;
+                if copied > entry_cap {
+                    return Err(format!(
+                        "Entry '{name}' in backup archive '{}' exceeds maximum allowed uncompressed size",
+                        zip_path.display()
+                    ));
+                }
+                total_uncompressed += copied;
             }
         }
     }
@@ -534,6 +667,18 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
         if !key_path.is_file() {
             return Err(format!(
                 "Expected key file '{}' is not a regular file",
+                key_path.display()
+            ));
+        }
+        let key_meta = std::fs::metadata(&key_path).map_err(|e| {
+            format!(
+                "Failed to inspect decryption key file '{}': {e}",
+                key_path.display()
+            )
+        })?;
+        if key_meta.len() > MAX_BACKUP_KEY_FILE_BYTES {
+            return Err(format!(
+                "Decryption key file '{}' exceeds maximum allowed size ({MAX_BACKUP_KEY_FILE_BYTES} bytes)",
                 key_path.display()
             ));
         }
@@ -639,7 +784,7 @@ pub async fn fetch_target_shelly_info(
     client: &RpcClient,
     host: &str,
 ) -> BackupResult<Map<String, Value>> {
-    let url = format!("http://{host}{SHELLY_DISCOVERY_PATH}");
+    let url = format_target_url(host, SHELLY_DISCOVERY_PATH)?;
     let result = client.get(host, SHELLY_DISCOVERY_PATH, false).await;
     if !result.error.is_empty() {
         return Err(format!(
@@ -739,6 +884,59 @@ mod tests {
         assert_eq!(
             build_backup_filename_at("fd00::1", "", "", "x"),
             "x_fd00-1_unnamed_unknown-firmware.zip"
+        );
+        // Embedded/malicious firmware strings with slashes, colons, control chars, or huge lengths
+        let embedded = build_backup_filename_at(
+            "192.168.1.50",
+            "Plug",
+            "20230913-112003/v2.1.0",
+            "20261128-083000",
+        );
+        assert_eq!(
+            embedded,
+            "20261128-083000_192-168-1-50_Plug_20230913-112003-v2-1-0.zip"
+        );
+        let hostile = build_backup_filename_at(
+            "192.168.1.50",
+            &"A".repeat(300),
+            "2.0.0/../../etc:stream\x1b[31m",
+            "20261128-083000",
+        );
+        assert!(!hostile.contains('/'));
+        assert!(!hostile.contains('\\'));
+        assert!(!hostile.contains(':'));
+        assert!(!hostile.chars().any(char::is_control));
+        assert!(hostile.len() <= 255);
+        assert!(ensure_safe_backup_output_path(Path::new("output/backup/"), &hostile).is_ok());
+        assert!(ensure_safe_backup_output_path(Path::new("output"), "../escape.zip").is_err());
+        assert!(ensure_safe_backup_output_path(Path::new("output"), "sub/escape.zip").is_err());
+    }
+
+    #[test]
+    fn rejects_zip_with_oversized_decompressed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bomb.zip");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        writer
+            .start_file("manifest.json", SimpleFileOptions::default())
+            .unwrap();
+        writer
+            .write_all(br#"{"model":"M","app_name":"A","fw_ver":"2.0.0","encrypt":false}"#)
+            .unwrap();
+        writer
+            .start_file("huge.bin", SimpleFileOptions::default())
+            .unwrap();
+        // Highly compressible zeroes exceeding MAX_BACKUP_ENTRY_UNCOMPRESSED_BYTES (16 MiB)
+        let block = vec![0u8; 1024 * 1024];
+        for _ in 0..17 {
+            writer.write_all(&block).unwrap();
+        }
+        writer.finish().unwrap();
+        let err = inspect_local_backup(&path).err().unwrap();
+        assert!(
+            err.contains("exceeds maximum allowed uncompressed size"),
+            "unexpected error: {err}"
         );
     }
 

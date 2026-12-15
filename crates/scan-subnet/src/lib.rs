@@ -4,9 +4,10 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
-use shelly_common::constants::SHELLY_DISCOVERY_PATH;
+use shelly_common::constants::{MAX_DISCOVERY_RESPONSE_BYTES, SHELLY_DISCOVERY_PATH};
 use shelly_common::discovery::{parse_shelly_discovery_payload, DiscoveredDeviceRow};
 use shelly_common::output::{format_device_label, vlog};
+use shelly_common::rpc::read_bounded_bytes;
 
 pub fn shelly_url(ip: &IpAddr, port: Option<u16>) -> String {
     let host = match ip {
@@ -25,6 +26,7 @@ pub fn build_client(connect_timeout: Duration, read_timeout: Duration) -> reqwes
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
+        .timeout(connect_timeout.saturating_add(read_timeout))
         .build()
         .expect("failed to build HTTP client")
 }
@@ -42,7 +44,10 @@ pub async fn probe(
     if response.status() != reqwest::StatusCode::OK {
         return None;
     }
-    let payload: serde_json::Value = response.json().await.ok()?;
+    let bytes = read_bounded_bytes(response, MAX_DISCOVERY_RESPONSE_BYTES)
+        .await
+        .ok()?;
+    let payload: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let row = parse_shelly_discovery_payload(&ip.to_string(), &payload)?;
     vlog(
         verbose,
