@@ -6,7 +6,7 @@ This is a functional Rust port of the Python **shelly-fleet** project. All 18 ut
 
 ## Requirements
 
-- Rust stable (MSRV 1.80; the repository uses `rust-toolchain.toml`)
+- Rust 1.89 or newer to build from source (`rust-toolchain.toml` selects stable)
 - Network access to your Shelly devices
 - mDNS discovery requires a host/network that supports link-local multicast
 

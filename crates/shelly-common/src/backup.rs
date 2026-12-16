@@ -537,13 +537,15 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
                     zip_path.display()
                 )
             })?;
-        if entry.name() == "manifest.json" {
+        let name = entry
+            .name()
+            .map_err(|e| format!("Corrupted ZIP archive '{}': {e}", zip_path.display()))?;
+        if name == "manifest.json" {
             manifest = Some(());
-        }
-        if entry.name() != "manifest.json" && entry.encrypted() {
+        } else if entry.encrypted() {
             entries_encrypted = true;
         }
-        if entry.name() == "passwd256" && entry.size() > 0 {
+        if name == "passwd256" && entry.size() > 0 {
             has_auth = true;
         }
     }
@@ -606,7 +608,8 @@ pub fn inspect_local_backup(zip_path: &Path) -> BackupResult<LocalBackupBundle> 
                 .by_index_raw(index)
                 .map_err(|e| e.to_string())?
                 .name()
-                .to_string();
+                .map_err(|e| format!("Corrupted ZIP archive '{}': {e}", zip_path.display()))?
+                .into_owned();
             let remaining_budget =
                 MAX_BACKUP_UNCOMPRESSED_TOTAL_BYTES.saturating_sub(total_uncompressed);
             if name == "passwd256" && has_auth {
